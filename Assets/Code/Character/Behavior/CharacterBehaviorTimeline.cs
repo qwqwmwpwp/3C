@@ -129,7 +129,7 @@ namespace ThreeC.CharacterBehavior
                 frame.Body.Write(new CharacterMotionCommand(start, Time, behavior, Held));
             frame.Body.Write(command);
             latestIsExternal = false;
-            Latest = new CharacterBehaviorObservation(behavior, seconds, frame.Version, Time);
+            Latest = new CharacterBehaviorObservation(behavior, seconds, frame.Version, Time, input);
             updates.Add(Latest);
             frame.Grants.Observe(behavior, frame.Version);
         }

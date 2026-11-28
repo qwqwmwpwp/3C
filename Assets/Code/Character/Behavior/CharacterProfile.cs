@@ -41,6 +41,7 @@ namespace ThreeC.CharacterBehavior
         {
             var movement = Movement;
             var dash = behaviorConfig ? behaviorConfig.Dash : null;
+            result.AttackMoveBlendSeconds = animationActions ? animationActions.AttackMoveBlendSeconds : CharacterBehaviorAnimationProfile.DefaultMoveBlendSeconds;
             result.WalkSpeed = movement?.WalkSpeed ?? CharacterMovementSettings.DefaultWalkSpeed;
             result.MoveSpeed = movement?.MoveSpeed ?? CharacterMovementSettings.DefaultMoveSpeed;
             result.SprintSpeed = movement?.SprintSpeed ?? CharacterMovementSettings.DefaultSprintSpeed;

@@ -5,7 +5,7 @@ namespace ThreeC.CharacterBehavior
     // 从固定步读取世界空间的完整三维运动，速度单位为米每秒，加速度单位为米每二次方秒。
     public readonly struct CharacterBasePoseMotion
     {
-        public readonly bool IsValid, HasAcceleration;
+        public readonly bool IsValid, HasAcceleration, ExternallyControlled;
         public readonly Vector3 ActualVelocity, ExpectedVelocity, ActualAcceleration;
         public readonly Vector3 Facing, ExpectedFacing;
         public readonly CollisionFlags CollisionFlags;
@@ -17,6 +17,7 @@ namespace ThreeC.CharacterBehavior
         {
             IsValid = source.IsValid;
             HasAcceleration = source.HasAcceleration;
+            ExternallyControlled = source.ExternallyControlled;
             ActualVelocity = source.WorldVelocity;
             ExpectedVelocity = source.WorldExpectedVelocity;
             ActualAcceleration = source.WorldAcceleration;
@@ -70,7 +71,6 @@ namespace ThreeC.CharacterBehavior
             in CharacterPlaybackObservation playback, in CharacterBasePoseOccupancy occupancy, CharacterBoneObservations bones)
         {
             Frame = frame;
-            Frame.GroundProjection = null; // 原步投影已由宿主完成，只交付固定值和发布的冻结轨迹。
             Context = context;
             RawMotion = motion;
             Trajectory = trajectory;

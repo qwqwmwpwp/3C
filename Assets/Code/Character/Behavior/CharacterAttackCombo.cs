@@ -1,450 +1,128 @@
-using System;
-using System.Collections.Generic;
 using UnityEngine;
 
 namespace ThreeC.CharacterBehavior
 {
-    // 在攻击许可内统一裁决各状态的进入、接续与退出，发布招式时钟和状态观测。
-    internal sealed class CharacterAttackBehavior : CharacterBehavior
+    // 将状态机的招式交接与预输入结果发布到外层攻击行为的执行日志。
+    internal interface ICharacterAttackEvents
     {
-        internal const float Tolerance = 0.000001f;
-        private readonly CharacterAttackLookup table;
-        private double skillReadyAt; // 本角色技能二的下一次可用时刻。
-        private readonly HashSet<int> enteredAtInstant = new HashSet<int>();
-        private readonly HashSet<int> processedTimeLinks = new HashSet<int>(); // 本状态实例已到达过阈值的路线下标。
-        private double instant = double.NaN;
-        private CharacterAttackExecution current;
-        private int id;
-        private string stateName, bufferResult;
-        private long instance;
-        private float startProgress;
-        private double startedAt;
-        private bool movingOpening, firstStep, moveStarted;
-        private CharacterAttackPending pending;
-        // 只有普通执行和普通预输入参数可以安全地共享只读预测表。
-        internal bool SupportsSharedForecastTable => (current == null || current is CharacterOrdinaryAttack) &&
-            (pending.Target.Definition == null || pending.Target.Definition is CharacterAttackMoveSettings);
-        internal CharacterAttackState State => current == null ? default :
-            new CharacterAttackState(id, stateName, instance, current, startProgress, startedAt, pending, bufferResult);
+        // 分配一次接续请求的身份。
+        long NewRequest();
+        // 记录接续请求的受理、拒绝或执行结果。
+        void Record(long request, CharacterBehaviorRequestStatus status, CharacterBehaviorRejectReason reason = default,
+            CharacterBufferEvent buffer = default, double? at = null);
+        // 完成旧招对应的行为执行记录。
+        void EndMove();
+        // 为新招建立行为执行记录。
+        void StartMove(long request);
+        // 撤销失败的交接并发布拒绝原因。
+        void FailSwitch(long request, CharacterBufferEvent buffer, double at);
+    }
+
+    // 接入外层行为准入和生命周期，并将招式推进委托给角色独占的攻击状态机。
+    internal sealed class CharacterAttackBehavior : CharacterBehavior, ICharacterAttackEvents
+    {
+        private readonly CharacterAttackStateMachine machine;
+        internal CharacterAttackState State => machine.State;
         public override bool DefersCompletionAtEndpoint => true;
-        public override float InputEndpointTolerance => Tolerance;
-        protected override object ExclusiveRuntimeStorage => enteredAtInstant;
-        public override CharacterBehaviorPhase Phase => current?.Phase ?? CharacterBehaviorPhase.Active;
-        public override bool IsComplete => current == null || current.IsComplete;
-        public override double NextBoundaryDelay => current == null ? double.PositiveInfinity :
-            NextEndpoint(current.NextBoundary) - current.Elapsed;
+        public override float InputEndpointTolerance => CharacterAttackStateMachine.Tolerance;
+        protected override object ExclusiveRuntimeStorage => machine;
+        public override CharacterBehaviorPhase Phase => machine.Phase;
+        public override bool IsComplete => machine.IsComplete;
+        public override double NextBoundaryDelay => machine.NextBoundaryDelay;
 
-        // 绑定作者表查询或本次预测的冻结查询，执行和连招缓存始终由本流程独占。
-        internal CharacterAttackBehavior(CharacterAttackLookup table) => this.table = table;
+        // 为本行为创建独立的状态机与接续缓存。
+        internal CharacterAttackBehavior(CharacterAttackLookup table) => machine = new CharacterAttackStateMachine(table, this);
 
-        // 选定首招并保存报价，框架准入成功后直接使用同一个冻结目标。
+        // 为外层行为准入选定首招并锁定报价。
         internal override CharacterBehaviorStart PrepareStart(CharacterBehaviorContext context, out CharacterBehaviorRejectReason reason)
         {
             reason = CharacterBehaviorRejectReason.StateCondition;
             if (IsActive) return null;
-            var target = SelectOpening(context, out reason);
+            var target = machine.SelectOpening(context, out reason);
             return target.Id == 0 ? null : new CharacterAttackStart(context, GetStaminaCost(context), target);
         }
 
-        // 切换失败已撤销状态所有权时，让外层流程在下一次裁决回收旧许可。
-        public override bool ShouldContinue(CharacterBehaviorContext context) => current != null;
+        // 当前状态退出后将攻击许可交还行为流程。
+        public override bool ShouldContinue(CharacterBehaviorContext context) => machine.HasState;
 
-        // 接收已经获准的首招申请。
-        internal override void StartPrepared(CharacterBehaviorStart request) => StartAttack(request.Context, ((CharacterAttackStart)request).Target);
-
-        // 按本批按键的原始顺序解析首个可进入的攻击状态。
-        private CharacterAttackTarget SelectOpening(CharacterBehaviorContext context, out CharacterBehaviorRejectReason reason)
+        // 获准后启动已选首招并打开行为生命周期。
+        internal override void StartPrepared(CharacterBehaviorStart request)
         {
-            reason = CharacterBehaviorRejectReason.NoRoute;
-            var presses = context.Input.AttackPresses;
-            for (int i = 0; i < presses.Count; i++)
-            {
-                var target = SelectInput(table.Openers, presses[i], context, true, out _, out _, out var failure);
-                if (target.Id != 0) { reason = default; return target; }
-                if (i == 0) reason = failure;
-            }
-            return default;
+            machine.StartAttack(request.Context, ((CharacterAttackStart)request).Target);
+            base.Start(request.Context);
         }
 
-        // 从首招进入时的实际地速判断本次整个连招的移动起手分类。
-        private static bool IsMoving(CharacterBehaviorContext context) => context.GroundVelocity.sqrMagnitude > 0.0025f;
+        // 在外层释放攻击许可前，优先处理招式终点的接续。
+        internal bool TryContinueAtEndpoint(CharacterBehaviorContext context) => machine.TryContinueAtEndpoint(context);
 
-        // 所有路径共用同一套定义、冷却及状态专属准入检查。
-        internal CharacterBehaviorRejectReason CheckAdmission(CharacterAttackDefinition definition, CharacterBehaviorContext context)
-        {
-            if (!definition.IsUsable) return CharacterBehaviorRejectReason.InvalidConfiguration;
-            return definition.CheckEntry(At(context, 0d, 0f, true), skillReadyAt);
-        }
-
-        // 查询首招是否获得状态机准入。
-        public override bool Evaluate(CharacterBehaviorContext context) => !IsActive && SelectOpening(context, out _).Id != 0;
-
-        // 为直接调用者解析并启动本次首招。
-        public override void Start(CharacterBehaviorContext context)
-        {
-            if (!IsActive) StartAttack(context, SelectOpening(context, out _));
-        }
-
-        // 打开一次攻击许可，锁定本次连招的首招分类。
-        private void StartAttack(CharacterBehaviorContext context, CharacterAttackTarget target)
-        {
-            if (target.Id == 0) return;
-            movingOpening = IsMoving(context);
-            bufferResult = null;
-            enteredAtInstant.Clear();
-            Enter(target, context);
-            base.Start(context);
-            firstStep = true;
-        }
-
-        // 创建并进入目标实例，统一更新状态身份、动画交接和从进入时刻起算的冷却。
-        private void Enter(CharacterAttackTarget target, CharacterBehaviorContext context)
-        {
-            var next = target.Definition.CreateExecution() ?? throw new InvalidOperationException($"攻击状态 {target.Id} 没有创建运行实例。");
-            float progress;
-            try
-            {
-                next.Enter(At(context, 0d, 0f, true));
-                progress = next.Progress;
-            }
-            catch (Exception failure)
-            {
-                // 尚未发布所有权，清理部分进入的新实例，同时保留原始进入异常及清理异常。
-                try { next.Exit(CharacterBehaviorEndReason.Withdrawn, context.IsPrediction); }
-                catch (Exception cleanup) { failure.Data["AttackEnterCleanup"] = cleanup; }
-                throw;
-            }
-            processedTimeLinks.Clear();
-            current = next;
-            id = target.Id;
-            stateName = target.Name;
-            instance++;
-            startProgress = progress;
-            startedAt = context.SimulationTime;
-            moveStarted = true;
-            BeginInstant(context.SimulationTime);
-            enteredAtInstant.Add(id);
-            target.Definition.OnEntered(context.SimulationTime, ref skillReadyAt);
-        }
-
-        // 同一角色时刻最多进入每个目标一次，避免零耗时自环及多状态环。
-        private void BeginInstant(double at)
-        {
-            if (at == instant) return;
-            instant = at;
-            enteredAtInstant.Clear();
-        }
-
-        // 按列表优先级检查同键路线，允许不同时段或不同条件选择不同目标。
-        private CharacterAttackTarget SelectInput(ReadOnlySpan<CharacterAttackLink> links, ThreeC.Player.AttackButton button,
-            CharacterBehaviorContext context, bool opener, out double at, out double expires, out CharacterBehaviorRejectReason reason)
-        {
-            at = expires = 0d;
-            reason = CharacterBehaviorRejectReason.NoRoute;
-            if (button == ThreeC.Player.AttackButton.None) return default;
-            foreach (var link in links)
-            {
-                if (link.Trigger != CharacterAttackTrigger.Input || link.Button != button) continue;
-                CharacterBehaviorRejectReason failure = default;
-                if (!link.AllowsOpening(opener ? IsMoving(context) : movingOpening))
-                    failure = CharacterBehaviorRejectReason.StateCondition;
-                else if (!opener)
-                {
-                    if (!link.HasValidWindow) failure = CharacterBehaviorRejectReason.InvalidConfiguration;
-                    else if (!(current.Duration > 0f))
-                    {
-                        at = expires = current.Elapsed;
-                        float progress = current.Progress;
-                        if (link.EarlySeconds > 0f) failure = CharacterBehaviorRejectReason.RequiresFixedDuration;
-                        else if (!(progress >= link.LinkStart && progress <= link.LinkEnd)) failure = CharacterBehaviorRejectReason.OutsideWindow;
-                    }
-                    else
-                    {
-                        double open = link.LinkStart * current.Duration;
-                        expires = link.LinkEnd * current.Duration;
-                        at = Math.Max(open, current.Elapsed);
-                        if (current.Elapsed + Tolerance < Math.Max(0d, open - link.EarlySeconds) || current.Elapsed > expires + Tolerance)
-                            failure = CharacterBehaviorRejectReason.OutsideWindow;
-                    }
-                }
-                if (failure == default)
-                {
-                    var target = table.Resolve(link, opener ? context : At(context, at - current.Elapsed, 0f), this, out failure);
-                    if (target.Id != 0) { reason = default; return target; }
-                }
-                if (reason == CharacterBehaviorRejectReason.NoRoute) reason = failure;
-            }
-            return default;
-        }
-
-        // 按键窗口合格且目标可准入时才覆盖一个预输入槽。
-        private void ReadLinks(CharacterBehaviorContext context, bool allowNewOpening = false)
-        {
-            var presses = context.Input.AttackPresses;
-            if (presses.Count == 0) return;
-            var links = table.Links(id);
-            for (int i = 0; i < presses.Count; i++)
-            {
-                var target = SelectInput(links, presses[i], context, false, out double at, out double expires, out var reason);
-                // 终点处未成为接续的输入仍可作为新首招，交给外层裁决记录唯一结果。
-                if (allowNewOpening && reason != default) continue;
-                long request = Journal?.NewRequest() ?? 0;
-                if (reason != default)
-                {
-                    bufferResult = reason switch {
-                        CharacterBehaviorRejectReason.NoRoute => "未覆盖：当前状态无此路线",
-                        CharacterBehaviorRejectReason.OutsideWindow => "未覆盖：窗口外",
-                        CharacterBehaviorRejectReason.Cooldown => "未覆盖：接续时仍在冷却",
-                        CharacterBehaviorRejectReason.StateCondition => "未覆盖：状态条件不满足",
-                        CharacterBehaviorRejectReason.RequiresFixedDuration => "未覆盖：此状态无固定时长，提前输入须设置为 0 秒",
-                        _ => "未覆盖：路线或目标配置无效"
-                    };
-                    Journal?.Record(RegisteredId, request, Execution.Instance, CharacterBehaviorRequestStatus.Rejected, reason);
-                    continue;
-                }
-                bufferResult = pending.Target.Id == 0 ? "已预输入" : "后一次输入已覆盖";
-                CloseBuffer(CharacterBufferEvent.Overwritten);
-                pending = new CharacterAttackPending { Request = request, Target = target, At = at, Expires = expires };
-                Journal?.Record(RegisteredId, request, Execution.Instance, CharacterBehaviorRequestStatus.Buffered, buffer: CharacterBufferEvent.Buffered);
-            }
-        }
-
-        // 优先执行已完成招式的端点接续，无可进入的目标时把本批按键留作新请求。
-        internal bool TryContinueAtEndpoint(CharacterBehaviorContext context)
-        {
-            startProgress = current.Progress;
-            moveStarted = false;
-            var endpoint = At(context, 0d, 0f);
-            ReadLinks(endpoint, allowNewOpening: true);
-            current.Advance(endpoint, current.Elapsed);
-            if (!TrySwitch(At(endpoint, 0d, 0f, true))) return false;
-            // 本批按键已交给原招，新实例本步只接收持续输入。
-            firstStep = true;
-            return true;
-        }
-
-        // 释放尚未执行的预输入并记录其终止事件。
-        private void CloseBuffer(CharacterBufferEvent change, CharacterBehaviorRejectReason reason = default, double? at = null)
-        {
-            if (pending.Target.Id == 0) return;
-            Journal?.Record(RegisteredId, pending.Request, Execution.Instance, CharacterBehaviorRequestStatus.Rejected, reason, buffer: change, at: at);
-            pending = default;
-        }
-
-        // 在状态报告的下个时刻与未到达的输入、时间路线之间取最近的边界。
-        private double NextEndpoint(double next)
-        {
-            if (pending.Target.Id != 0 && pending.At > current.Elapsed) next = Math.Min(next, pending.At);
-            var links = table.Links(id);
-            if (links.IsEmpty || !(current.Duration > 0f)) return next;
-            for (int i = 0; i < links.Length; i++)
-            {
-                var link = links[i];
-                if (link.Trigger != CharacterAttackTrigger.Time || processedTimeLinks.Contains(i) ||
-                    !link.HasValidTime || !link.AllowsOpening(movingOpening)) continue;
-                double time = link.LinkStart * current.Duration;
-                if (time > current.Elapsed) next = Math.Min(next, time);
-            }
-            return next;
-        }
-
-        // 依次尝试已到时的预输入、专属状态的目标请求及按表顺序匹配的自动转移。
-        private bool TrySwitch(CharacterBehaviorContext context)
-        {
-            BeginInstant(context.SimulationTime);
-            if (pending.Target.Id != 0 && pending.At <= current.Elapsed + Tolerance)
-            {
-                var reason = current.Elapsed > pending.Expires + Tolerance ? CharacterBehaviorRejectReason.OutsideWindow :
-                    CheckAdmission(pending.Target.Definition, context);
-                if (reason == default)
-                {
-                    var accepted = pending;
-                    pending = default;
-                    Switch(accepted.Target, context, accepted.Request, CharacterBufferEvent.Executed);
-                    return true;
-                }
-                CloseBuffer(CharacterBufferEvent.Expired, reason, context.SimulationTime);
-            }
-            int requested = current.RequestedTarget;
-            if (requested != 0 && TryAutomatic(CharacterAttackLink.ToState(requested), context)) return true;
-            var links = table.Links(id);
-            for (int i = 0; i < links.Length; i++)
-            {
-                var link = links[i];
-                if (!link.AllowsOpening(movingOpening)) continue;
-                bool matches = link.Trigger switch {
-                    CharacterAttackTrigger.Completed => current.IsComplete,
-                    CharacterAttackTrigger.Time => ConsumeTimeLink(i, link),
-                    CharacterAttackTrigger.Result => link.Result != 0 && current.Result == link.Result,
-                    _ => false
-                };
-                if (matches && TryAutomatic(link, context)) return true;
-            }
-            return false;
-        }
-
-        // 阈值首次到达时先消费该定时路线；冷却、专属条件或防环检查拒绝后均不再重试。
-        private bool ConsumeTimeLink(int index, CharacterAttackLink link)
-        {
-            if (!link.HasValidTime || processedTimeLinks.Contains(index)) return false;
-            bool reached = current.Progress >= link.LinkStart ||
-                current.Duration > 0f && current.Elapsed >= link.LinkStart * current.Duration;
-            return reached && processedTimeLinks.Add(index);
-        }
-
-        // 自动与动态意图经过同一目标查找和准入后才获得新的执行实例。
-        private bool TryAutomatic(CharacterAttackLink link, CharacterBehaviorContext context)
-        {
-            if (enteredAtInstant.Contains(link.TargetId)) return false;
-            var target = table.Resolve(link, context, this, out _);
-            if (target.Id == 0) return false;
-            Switch(target, context, Journal?.NewRequest() ?? 0, default);
-            return true;
-        }
-
-        // 交接时先终结旧实例并清理其缓存，再进入新状态并发布对应执行号。
-        private void Switch(CharacterAttackTarget target, CharacterBehaviorContext context, long request, CharacterBufferEvent buffer)
-        {
-            CloseBuffer(CharacterBufferEvent.Cancelled, at: context.SimulationTime);
-            Journal?.End(this, CharacterBehaviorEndReason.Completed);
-            try
-            {
-                ExitCurrent(CharacterBehaviorEndReason.Completed, context.IsPrediction);
-                Enter(target, context);
-                Journal?.Start(this, request);
-            }
-            catch (Exception failure)
-            {
-                IsActive = false;
-                // 登记新实例时还会读取其阶段；登记失败也需释放已成功进入的目标。
-                try { ExitCurrent(CharacterBehaviorEndReason.Withdrawn, context.IsPrediction); }
-                catch (Exception cleanup) { failure.Data["AttackSwitchCleanup"] = cleanup; }
-                Journal?.Record(RegisteredId, request, Execution.Instance, CharacterBehaviorRequestStatus.Rejected,
-                    CharacterBehaviorRejectReason.InvalidConfiguration, buffer: buffer == CharacterBufferEvent.Executed
-                        ? CharacterBufferEvent.Cancelled : default, at: context.SimulationTime);
-                throw;
-            }
-            Journal?.Record(RegisteredId, request, Execution.Instance, CharacterBehaviorRequestStatus.Started, buffer: buffer, at: context.SimulationTime);
-        }
-
-        // 产生子区间的准确时间；已经消耗的离散输入不再交付给下一时段。
-        private static CharacterBehaviorContext At(CharacterBehaviorContext context, double offset, float seconds, bool heldOnly = false)
-        {
-            var input = context.Input;
-            if (offset > 0d || heldOnly) input = new CharacterInputSnapshot(input.Direction, false, input.GuardHeld, default, input.Gait);
-            return new CharacterBehaviorContext(input, context.Facing, seconds, context.Settings, context.StaminaRemaining,
-                context.DashCooldownRemaining, context.SimulationTime + offset, context.GroundVelocity, context.SeparateBoundaries, context.IsPrediction);
-        }
-
-        // 普通行为入口只推进攻击时钟，位移由普通移动行为独立提供。
+        // 推进招式时钟及路线，普通位移由移动行为计算。
         public override Vector2 Update(CharacterBehaviorContext context)
         {
-            if (current == null) return default;
-            moveStarted = firstStep;
-            startProgress = current.Progress;
-            if (firstStep) context = At(context, 0d, context.DeltaTime, true);
-            else ReadLinks(context);
-            firstStep = false;
-            if (context.SeparateBoundaries && context.DeltaTime > 0f)
-            {
-                AdvanceSegment(context, context.DeltaTime, NextEndpoint(current.NextBoundary));
-                return default;
-            }
-            current.Advance(At(context, 0d, 0f), current.Elapsed);
-            double offset = 0d;
-            while (true)
-            {
-                var endpoint = At(context, offset, 0f, true);
-                while (TrySwitch(endpoint)) current.Advance(endpoint, current.Elapsed);
-                double remaining = context.DeltaTime - offset;
-                if (!(remaining > 0d) || current.IsComplete) return default;
-                double next = NextEndpoint(current.NextDecision);
-                double seconds = Math.Min(remaining, next - current.Elapsed);
-                if (!(seconds > 0d) || !(offset + seconds > offset))
-                    throw new InvalidOperationException($"攻击状态 {id} 在 {current.Elapsed} 秒没有可推进的下一边界。");
-                AdvanceSegment(At(context, offset, (float)seconds, true), seconds, next);
-                offset += seconds;
-            }
+            machine.Advance(context);
+            return Vector2.zero;
         }
 
-        // 将浮点步长吸附到实际跨过的阶段端点，避免下一次裁决重复同一边界。
-        private void AdvanceSegment(CharacterBehaviorContext context, double seconds, double boundary)
-        {
-            double end = current.Elapsed + seconds;
-            if (seconds >= (float)(boundary - current.Elapsed)) end = Math.Max(end, boundary);
-            if (boundary == current.Duration) end = Math.Min(end, boundary);
-            current.Advance(context, end);
-        }
+        // 将当前状态机的禁行区间交给调度器，与其他行为的移动约束一起裁决。
+        internal CharacterAttackMovementWindow CaptureMovement(double time) => machine.CaptureMovement(time);
 
-        // 发布本步攻击实例和开始边沿，移动许可由移动行为独立记录。
+        // 记录收招时首次获准的普通移动，再发布本步招式观测和开始边沿。
         internal override void RecordOutcome(bool moveApproved, ref CharacterBehaviorStep step)
         {
-            if (current == null) return;
+            if (!machine.HasState) return;
+            if (moveApproved && step.OrdinarySpeedLimit > 0f) machine.RecordRecoveryMove(step.StartSeconds);
             ReadOutcome(ref step);
-            step.AttackMoveStarted = moveStarted;
+            step.AttackMoveStarted = machine.MoveStarted;
         }
 
-        // 发布当前状态的冻结观测和缓存信息。
-        internal override void ReadOutcome(ref CharacterBehaviorStep step) => step.Attack = State;
-
-        // 将活动实例、缓存、冷却、定时路线消费记录及零时刻防环状态独立复制到预测流程。
-        protected override void CopyRuntimeStateTo(CharacterBehavior target)
+        // 发布招式观测，并将当前实例选用的通用前移功能交给运动指令。
+        internal override void ReadOutcome(ref CharacterBehaviorStep step)
         {
-            var copy = (CharacterAttackBehavior)target;
-            copy.current = current?.CopyForPrediction();
-            if (current != null && (copy.current == null || ReferenceEquals(current, copy.current)))
-                throw new InvalidOperationException($"攻击状态 {id} 必须提供独立的预测运行实例。");
-            copy.id = id;
-            copy.stateName = stateName;
-            copy.instance = instance;
-            copy.startProgress = startProgress;
-            copy.startedAt = startedAt;
-            copy.firstStep = firstStep;
-            copy.movingOpening = movingOpening;
-            copy.moveStarted = moveStarted;
-            copy.bufferResult = bufferResult;
-            copy.pending = pending;
-            copy.pending.Target = pending.Target.Snapshot();
-            copy.skillReadyAt = skillReadyAt;
-            copy.instant = instant;
-            copy.enteredAtInstant.Clear();
-            copy.enteredAtInstant.UnionWith(enteredAtInstant);
-            copy.processedTimeLinks.Clear();
-            copy.processedTimeLinks.UnionWith(processedTimeLinks);
+            step.Attack = State;
+            if (machine.HasState) step.ForwardMotion = machine.ForwardMotion;
         }
 
-        // 输入连续性中断时只撤销未执行的接续。
-        protected override void OnInputContinuityEnded() => CloseBuffer(CharacterBufferEvent.Cancelled);
+        // 将状态机的独立运行数据复制给预测副本。
+        protected override void CopyRuntimeStateTo(CharacterBehavior target) =>
+            machine.CopyTo(((CharacterAttackBehavior)target).machine);
 
-        // 先解除当前实例的所有权，再交付退出回调，后续恢复和外层撤销均无法重复退出。
-        private void ExitCurrent(CharacterBehaviorEndReason reason, bool isPrediction)
-        {
-            var previous = current;
-            current = null;
-            id = 0;
-            stateName = null;
-            firstStep = moveStarted = false;
-            processedTimeLinks.Clear();
-            previous?.Exit(reason, isPrediction);
-        }
+        // 仅撤销失效输入留下的预输入。
+        protected override void OnInputContinuityEnded() => machine.CancelBufferedInput();
 
-        // 在自然结束、外部接管或被打断时退出活动状态并保留跨许可冷却。
+        // 释放当前招式及其限制，跨招冷却由状态机继续保存。
         public override void End()
         {
-            CloseBuffer(CharacterBufferEvent.Cancelled);
-            try { ExitCurrent(Execution.EndReason, IsPrediction); }
-            finally { base.End(); }
+            machine.End();
+            base.End();
         }
 
-        // 角色重置时释放本代缓存和冷却，招式实例序号继续单调增长。
+        // 重置行为生命周期和本角色的跨招冷却。
         internal override void Reset()
         {
             base.Reset();
-            skillReadyAt = 0d;
-            enteredAtInstant.Clear();
-            instant = double.NaN;
-            pending = default;
-            bufferResult = null;
+            machine.Reset();
+        }
+
+        // 为状态机接续分配外层请求号。
+        long ICharacterAttackEvents.NewRequest() => Journal?.NewRequest() ?? 0;
+
+        // 记录当前行为实例的接续决定。
+        void ICharacterAttackEvents.Record(long request, CharacterBehaviorRequestStatus status,
+            CharacterBehaviorRejectReason reason, CharacterBufferEvent buffer, double? at) =>
+            Journal?.Record(RegisteredId, request, Execution.Instance, status, reason, buffer: buffer, at: at);
+
+        // 在旧招阶段仍可读时结束旧执行记录。
+        void ICharacterAttackEvents.EndMove() => Journal?.End(this, CharacterBehaviorEndReason.Completed);
+
+        // 使用新招阶段创建接续后的执行记录。
+        void ICharacterAttackEvents.StartMove(long request) => Journal?.Start(this, request);
+
+        // 发布失败的接续并撤销外层活动标记。
+        void ICharacterAttackEvents.FailSwitch(long request, CharacterBufferEvent buffer, double at)
+        {
+            IsActive = false;
+            Journal?.Record(RegisteredId, request, Execution.Instance, CharacterBehaviorRequestStatus.Rejected,
+                CharacterBehaviorRejectReason.InvalidConfiguration,
+                buffer: buffer == CharacterBufferEvent.Executed ? CharacterBufferEvent.Cancelled : default, at: at);
         }
     }
 }

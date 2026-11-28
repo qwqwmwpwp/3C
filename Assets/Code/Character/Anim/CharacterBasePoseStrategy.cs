@@ -123,11 +123,11 @@ namespace ThreeC.CharacterBehavior
             return Register(new CharacterBoneRequest(default, relativePath, secondsAgo));
         }
 
-        // 声明从本次输入时钟开始的前瞻秒数，同一时刻在一次采集中只取一次。
+        // 声明相对本次输入时钟的有符号秒数，同一时刻在一次采集中只取一次。
         public CharacterTrajectoryQuery RequireTrajectorySample(float secondsAhead)
         {
             EnsureOpen();
-            if (!(secondsAhead >= 0f) || float.IsInfinity(secondsAhead))
+            if (float.IsNaN(secondsAhead) || float.IsInfinity(secondsAhead))
                 throw new ArgumentOutOfRangeException(nameof(secondsAhead));
             int index = trajectoryTimes.IndexOf(secondsAhead);
             if (index >= 0) return new CharacterTrajectoryQuery(index, catalogId);
@@ -136,8 +136,8 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 按固定步或渲染时刻采集在同一装配中声明的轨迹点。
-        internal CharacterTrajectoryObservations CaptureTrajectory(IAnimationTrajectorySnapshot snapshot, double time) =>
-            new CharacterTrajectoryObservations(snapshot, time, catalogId, frozenTimes);
+        internal CharacterTrajectoryObservations CaptureTrajectory(in AnimationMotionPath path) =>
+            new CharacterTrajectoryObservations(path, catalogId, frozenTimes);
 
         // 合并同一骨骼和同一时刻的请求并返回稳定的读取索引。
         private CharacterBoneQuery Register(CharacterBoneRequest request)

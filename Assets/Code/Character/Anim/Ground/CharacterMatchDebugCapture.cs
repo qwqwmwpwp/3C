@@ -7,9 +7,6 @@ using System.Collections.Generic;
 namespace ThreeC.CharacterBehavior
 {
 #if UNITY_EDITOR
-    // 标记本次查询实际采用的评分来源。
-    internal enum GroundMatchScoring { None, Compatibility, Schema }
-
     // 保存诊断候选的状态、片段内时间、实际倍率和分项代价。
     internal struct CharacterMatchDebugEntry
     {
@@ -52,7 +49,6 @@ namespace ThreeC.CharacterBehavior
         internal readonly GroundMatchQueryTrace Trace = new GroundMatchQueryTrace();
         public readonly CharacterMatchDebugEntry[] Top = new CharacterMatchDebugEntry[3];
         public int TopCount;
-        public GroundMatchScoring Scoring;
         public bool HistoryFallback;
         public int LibraryCount => libraryNames?.Count ?? 0;
 
@@ -60,7 +56,6 @@ namespace ThreeC.CharacterBehavior
         internal void Reset()
         {
             Query = Reason = Choice = Rule = Libraries = CompatibilityIssue = null;
-            Scoring = GroundMatchScoring.None;
             HistoryFallback = false;
             Array.Clear(libraryCounts, 0, LibraryCount);
             libraryNames = null;
@@ -93,7 +88,6 @@ namespace ThreeC.CharacterBehavior
             Rule = source.Rule;
             Libraries = source.Libraries;
             CompatibilityIssue = source.CompatibilityIssue;
-            Scoring = source.Scoring;
             HistoryFallback = source.HistoryFallback;
             Counts = source.Counts;
             Chosen = source.Chosen;
@@ -105,20 +99,13 @@ namespace ThreeC.CharacterBehavior
             Array.Copy(source.libraryCounts, libraryCounts, LibraryCount);
         }
 
-        // 记录本轮评分采用的布局和历史范围，后续回退会覆盖先前的范围。
-        internal void StartScoring(in GroundSearchFrame frame)
-        {
-            Scoring = frame.Features.Active ? GroundMatchScoring.Schema : GroundMatchScoring.Compatibility;
-            HistoryFallback = !frame.AllowPast;
-        }
-
         // 每次真实扫描使用本轮的计数、排名和评分维度，前一次尝试保存在经过记录中。
         internal void BeginScan(in GroundSearchFrame frame)
         {
             Array.Clear(libraryCounts, 0, LibraryCount);
             Counts = default;
             TopCount = 0;
-            StartScoring(frame);
+            HistoryFallback = !frame.AllowPast;
         }
 
         // 区分整条轨道的淘汰与逐采样点的入场过滤。

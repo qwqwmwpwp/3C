@@ -31,9 +31,16 @@ namespace ThreeC.CharacterBehavior
         // 将本批次安装到目标阶段前或后，保留原有 PlayerLoop。
         public void Install(Type stage, Type batch, bool before = false)
         {
+            installed = Install(stage, batch, Finish, before);
+        }
+
+        // 安装单个共享阶段回调，由调用方决定该阶段如何遍历或封存角色。
+        internal static bool Install(Type stage, Type batch, PlayerLoopSystem.UpdateFunction finish, bool before)
+        {
             var loop = PlayerLoop.GetCurrentPlayerLoop();
-            installed = Insert(ref loop, stage, new PlayerLoopSystem { type = batch, updateDelegate = Finish }, before);
-            if (installed) PlayerLoop.SetPlayerLoop(loop);
+            if (!Insert(ref loop, stage, new PlayerLoopSystem { type = batch, updateDelegate = finish }, before)) return false;
+            PlayerLoop.SetPlayerLoop(loop);
+            return true;
         }
 
         // 缺少阶段时可就地提交；依赖物理求解时刻的调用方必须等待真实阶段。

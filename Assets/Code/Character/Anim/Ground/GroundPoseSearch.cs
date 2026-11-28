@@ -8,40 +8,45 @@ namespace ThreeC.CharacterBehavior
     internal readonly struct GroundSearchFrame
     {
         internal readonly CharacterFootObservation Feet;
-        internal readonly CharacterMatchTrajectory Goal;
+        internal readonly AnimationMotionPath Source;
+        private readonly GroundMotionUse use;
+        private readonly GroundPathObservation path;
+        internal readonly bool[] OmittedPath;
+        internal readonly float PredictedSpeed;
         internal readonly GroundMatchCost Profile;
         internal readonly CharacterGroundTrajectory Trajectory;
         internal readonly float Speed, StartSpeed, ClockScale;
         internal readonly GroundFeatureQuery Features;
         private readonly GroundLibraryObservations observations;
-        private readonly float? ahead;
         internal readonly GroundFeatureGroups Groups;
-        internal readonly bool AllowPast, LegacyPelvis;
+        internal readonly bool AllowPast;
 #if UNITY_EDITOR
         private readonly bool captureCosts;
 #endif
 
         // 固定一次搜索及其交还、续播比较所使用的输入。
-        internal GroundSearchFrame(in CharacterFootObservation feet, in CharacterMatchTrajectory goal,
+        internal GroundSearchFrame(in CharacterFootObservation feet, in AnimationMotionPath source, GroundMotionUse use, float predictedSpeed,
             GroundMatchCost profile, float speed, float startSpeed, CharacterGroundTrajectory trajectory, float clockScale,
-            GroundLibraryObservations observations, GroundFeatureGroups groups, float? ahead = null
+            GroundLibraryObservations observations, GroundFeatureGroups groups
 #if UNITY_EDITOR
             , bool captureCosts = false
 #endif
             )
         {
             Feet = feet;
-            Goal = goal;
+            Source = source;
+            this.use = use;
+            path = null;
+            OmittedPath = null;
+            PredictedSpeed = predictedSpeed;
             Profile = profile;
             Speed = speed;
             StartSpeed = startSpeed;
             ClockScale = clockScale;
             this.observations = observations;
-            this.ahead = ahead;
             Features = default;
             Groups = groups;
             AllowPast = true;
-            LegacyPelvis = false;
             Trajectory = trajectory;
 #if UNITY_EDITOR
             this.captureCosts = captureCosts;
@@ -49,27 +54,46 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 保留冻结的运动与时钟，仅切换到一个库真实可用的观测和计分参数。
-        private GroundSearchFrame(in GroundSearchFrame frame, in CharacterMatchTrajectory goal, GroundFeatureQuery features,
-            bool pelvis, bool past)
+        private GroundSearchFrame(in GroundSearchFrame frame, GroundPathObservation path, GroundFeatureQuery features,
+            bool past, bool[] omitted)
         {
             this = frame;
-            Goal = goal;
+            this.path = path;
             Features = features;
-            LegacyPelvis = pelvis;
             AllowPast = past;
+            OmittedPath = omitted;
         }
 
         // 查找当前库的专属评分输入；失败时诊断保留库下标和缺失通道。
         internal bool TryLibrary(int index, out GroundSearchFrame frame, out string reason, out int channel)
         {
-            bool ready = observations.TryRead(index, ahead, Groups, Goal, out var goal, out var features,
-                out bool pelvis, out reason, out channel);
-            frame = ready ? new GroundSearchFrame(this, goal, features, pelvis, AllowPast) : default;
+            bool ready = observations.TryRead(index, Source, use, Groups, out var projected, out var features,
+                out reason, out channel);
+            frame = ready ? new GroundSearchFrame(this, projected, features, AllowPast, OmittedPath) : default;
             return ready;
         }
 
+#if UNITY_EDITOR
+        // 记录本次评分中可用和省略的轨迹分量。
+        internal string DescribePath() => path.Describe(Source, OmittedPath);
+#endif
+
         // 所有合法入点均缺少前史时，使用同一库相同的其余评分维度。
-        internal GroundSearchFrame WithoutHistory() => new GroundSearchFrame(this, Goal, Features, LegacyPelvis, false);
+        internal GroundSearchFrame WithoutHistory() => new GroundSearchFrame(this, path, Features, false, OmittedPath);
+
+        // 清空本次扫描累计的候选轨迹覆盖。
+        internal void BeginPathScan() => path.BeginScan();
+
+        // 给本范围登记一个因轨迹越界而未得分的合法入点。
+        internal void ObserveCoverage(CharacterMotionTrack track, float time, float rate) =>
+            path.ObserveCoverage(track, time, rate * ClockScale);
+
+        // 全轮按相同的候选缺样掩码重新评分。
+        internal GroundSearchFrame WithoutPath(bool[] omitted) =>
+            new GroundSearchFrame(this, path, Features, AllowPast, omitted);
+
+        // 读取本次整轮扫描可统一省略的辅助轨迹分量。
+        internal bool[] CommonOmissions() => path.CommonOmissions();
 
         // 使用候选真实入点、素材倍率和制动进度计算该姿势的分项贡献。
         internal GroundMatchCost Score(CharacterMotionTrack track, int index, GroundPlaybackPace pace,
@@ -98,13 +122,27 @@ namespace ThreeC.CharacterBehavior
                 braking = GroundPlaybackPace.BrakeRate(Trajectory, track.BrakeSeconds, time, stopEntry ?? time, stopPhase ?? phase);
             }
             rate = pace.Rate(Speed, StartSpeed, braking, out float excess);
-            var cost = GroundMotionCost.Evaluate(track, time, sample, Feet, Goal, Speed, rate * ClockScale, excess, Profile, Features.Active, Groups, AllowPast, LegacyPelvis);
-            if (Features.Active)
-                cost.Features = Features.Score(track, time, rate * ClockScale, Goal, Groups, AllowPast, out cost.MissingHistory
+            float speedRatio = Mathf.Lerp(Speed, PredictedSpeed, 0.5f) / Mathf.Max(0.01f, track.ReferenceSpeed);
+            float paceError = track.IsLoop ? Mathf.Log(Mathf.Clamp(speedRatio, 0.2f, 5f)) : 0f;
+            var cost = new GroundMatchCost
+            {
+                Contact = Feet.ContactCost(sample.Contact) * Profile.Contact,
+                Pace = (paceError * paceError + excess) * Profile.Pace
+            };
+            if (use == GroundMotionUse.Stop && Trajectory.IsBraking)
+            {
+                float end = track.IsStop ? track.BrakeSeconds : time + Trajectory.RemainingStopSeconds * rate * ClockScale;
+                float distance = GroundMotionPath.Travel(track, time, end);
+                float difference = distance - Trajectory.RemainingStopDistance;
+                cost.StopDistance = !track.IsLoop && !track.IsStop && end > track.Seconds + 0.00001f && Profile.StopDistance > 0f ?
+                    float.PositiveInfinity : difference * difference * Profile.StopDistance;
+            }
+            cost.Features = Features.Score(track, time, rate * ClockScale, Groups, AllowPast, out cost.MissingHistory
 #if UNITY_EDITOR
-                    , captureCosts, out cost.FeatureBreakdown
+                , captureCosts, out cost.FeatureBreakdown
 #endif
-                    );
+                );
+            if (!cost.MissingHistory) path.Score(track, time, rate * ClockScale, OmittedPath, ref cost);
             return cost;
         }
     }
@@ -213,9 +251,9 @@ namespace ThreeC.CharacterBehavior
             cost.Entry = query.EntryPenalty(track);
             total = cost.Total;
 #if UNITY_EDITOR
-            CharacterMotionMatchDiagnostics.SetContinuing(DebugFrame, track, last.FullBody.Binding.StateName, currentFrame, time, rate, cost);
+            CharacterMotionMatchDiagnostics.SetContinuing(DebugFrame, track, last.FullBody.Binding.StateName, time, rate, cost);
 #endif
-            return true;
+            return total < float.PositiveInfinity && !float.IsNaN(total);
         }
 
         // 按配置逐库尝试或统一扫描，跳过当前范围没有组候选的库。
@@ -269,6 +307,21 @@ namespace ThreeC.CharacterBehavior
                     if (!selected.Ordered) break;
                     continue;
                 }
+                if (!selected.Ordered)
+                {
+                    // 合库共用同一份实测输入，所有有候选的库都须通过自己的采样前置检查。
+                    for (int j = i + 1; j < selected.Count; j++)
+                    {
+                        int other = selected.Scope.Indices[j];
+                        if (!selected.Scope.AllowsLibrary(other, selected.Relaxed) ||
+                            frame.TryLibrary(other, out _, out reason, out channel)) continue;
+#if UNITY_EDITOR
+                        debug?.Trace.RejectSource(selected, other, reason, channel);
+                        debug?.Trace.RejectScope(selected, "联合评分的输入库不可用，未开始扫描");
+#endif
+                        return result;
+                    }
+                }
                 var attempt = selected.Ordered ? new GroundPoseQuery(query, selected.ForLibrary(index)) : query;
                 result = Find(attempt, ref scoring, out winner, record);
                 if (winner == null && selected.Ordered) continue;
@@ -291,8 +344,20 @@ namespace ThreeC.CharacterBehavior
             out CharacterMotionTrack winner, bool record)
         {
             var result = Scan(query, frame, out winner, out bool missingHistory, record);
-            if (winner != null || !missingHistory) return result;
-            frame = frame.WithoutHistory();
+            if (winner != null) return result;
+            var omitted = frame.CommonOmissions();
+            if (omitted != null)
+            {
+                frame = frame.WithoutPath(omitted);
+                result = Scan(query, frame, out winner, out missingHistory, record);
+                if (winner != null) return result;
+            }
+            if (!missingHistory) return result;
+            // 去掉骨骼历史后合法候选集合可能扩大，重新从完整轨迹维度计算覆盖。
+            frame = frame.WithoutHistory().WithoutPath(null);
+            result = Scan(query, frame, out winner, out _, record, historyRetry: true);
+            if (winner != null || (omitted = frame.CommonOmissions()) == null) return result;
+            frame = frame.WithoutPath(omitted);
             return Scan(query, frame, out winner, out _, record, historyRetry: true);
         }
 
@@ -301,6 +366,7 @@ namespace ThreeC.CharacterBehavior
             out CharacterMotionTrack winner, out bool missingHistory, bool record, bool historyRetry = false)
         {
             missingHistory = false;
+            frame.BeginPathScan();
             using var sample = marker.Auto();
 #if UNITY_EDITOR
             var debug = record ? DebugFrame : null;
@@ -354,6 +420,15 @@ namespace ThreeC.CharacterBehavior
                     }
                     float time = track.TimeAt(i);
                     var cost = frame.Score(track, i, pace, out float rate);
+                    if (cost.MissingPath)
+                    {
+                        frame.ObserveCoverage(track, time, rate);
+#if UNITY_EDITOR
+                        debug?.Reject(GroundMatchFilter.Window, track.LibraryIndex);
+                        debug?.Trace.RecordMissingPath(track.LibraryLabel, cost.MissingPathChannel, cost.MissingPathTime);
+#endif
+                        continue;
+                    }
                     if (cost.MissingHistory)
                     {
                         missingHistory = true;
@@ -379,7 +454,7 @@ namespace ThreeC.CharacterBehavior
                 }
             }
 #if UNITY_EDITOR
-            debug?.Trace.RecordScan(debug, query.Selection, best, winner, historyRetry);
+            debug?.Trace.RecordScan(debug, query.Selection, best, winner, historyRetry, frame.DescribePath());
 #endif
             return best;
         }

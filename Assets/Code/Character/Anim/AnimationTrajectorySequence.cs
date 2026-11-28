@@ -52,7 +52,7 @@ namespace ThreeC.CharacterBehavior
         // 检查采样数据能否作为插值输入。
         private static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
 
-        // 以来源时钟查询世界姿态，离散归属使用该时刻最近已到达的键。
+        // 以来源时钟查询世界姿态，两个控制归属之间的插值保留外部控制标记。
         public bool TrySample(double now, float secondsAhead, out AnimationTrajectorySample sample)
         {
             sample = default;
@@ -69,10 +69,7 @@ namespace ThreeC.CharacterBehavior
             }
             var a = keys[next - 1];
             float t = (float)((offset - a.SecondsAhead) / (b.SecondsAhead - a.SecondsAhead));
-            sample = a.Sample;
-            sample.Position = Vector3.Lerp(a.Sample.Position, b.Sample.Position, t);
-            sample.Velocity = Vector3.Lerp(a.Sample.Velocity, b.Sample.Velocity, t);
-            sample.Rotation = Quaternion.Slerp(a.Sample.Rotation, b.Sample.Rotation, t);
+            sample = AnimationTrajectorySample.Between(a.Sample, b.Sample, t);
             return true;
         }
 

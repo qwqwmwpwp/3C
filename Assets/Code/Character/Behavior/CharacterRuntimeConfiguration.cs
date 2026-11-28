@@ -2,7 +2,7 @@ using UnityEngine;
 
 namespace ThreeC.CharacterBehavior
 {
-    /// <summary>解析当前实例的共享配置、默认数值与覆盖值。编辑器预演也可在组件初始化前读取。</summary>
+    /// <summary>解析当前角色实例的共享配置、默认数值与覆盖值。</summary>
     internal readonly struct CharacterRuntimeConfiguration
     {
         private readonly CharacterConfigurationBlackboard board;
@@ -39,7 +39,7 @@ namespace ThreeC.CharacterBehavior
         private float TurnSpeed => InputMath.NonNegative((Profile ? Profile.Movement : null)?.MoveTurnSpeed
             ?? CharacterMovementSettings.DefaultMoveTurnSpeed, CharacterMovementSettings.DefaultMoveTurnSpeed);
 
-        // 组合实例的有效配置、绑定的刚体和烘焙步距，供实走和预演使用。
+        // 组合实例的有效配置、绑定的刚体和烘焙步距，供实走和预测使用。
         internal CharacterDriveParameters DriveParameters(Rigidbody body, CharacterMotorSettings motorSettings, float footfallDistance)
         {
             float acceleration = Overrides.GroundAcceleration.Resolve(motorSettings.groundAcceleration);
@@ -49,12 +49,6 @@ namespace ThreeC.CharacterBehavior
 
         // 装配时固定行为集合和打断关系，供实走与预测的所有流程共享。
         internal void InitializeRegistration() => board.InitializeRegistration(Profile, allowGuard);
-        // 未进入运行时的编辑器预演也只捕获一次注册集合，后续每份副本在主线程冻结自己的数值。
-        internal System.Func<CharacterBehaviorFlow> CreateRehearsalFactory()
-        {
-            var registration = board.ResolveRegistration(Profile, allowGuard);
-            return () => CharacterBehaviorAssembly.ForCharacter(registration, snapshot: true);
-        }
 
         // 按当前角色配置装配独立流程，预测时按值捕获动作定义和连招路线。
         internal CharacterBehaviorFlow CreateBehaviorFlow(bool snapshot = false) =>

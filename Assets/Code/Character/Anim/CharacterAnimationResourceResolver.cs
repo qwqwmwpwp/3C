@@ -117,6 +117,15 @@ namespace ThreeC.CharacterBehavior
             Command = Blend.Value > 0f ? CharacterAnimationPlaybackCommand.CrossFade : CharacterAnimationPlaybackCommand.Play;
         }
 
+        // 将初次显露的基础步态切换限制在上层交还窗口内，完全被遮住时可直接从选定姿势开始。
+        internal CharacterAnimationLayerPlan(in CharacterAnimationLayerPlan source, float sourceLength, float availableSeconds)
+        {
+            this = source;
+            if (Command != CharacterAnimationPlaybackCommand.CrossFade || Blend.InSeconds(sourceLength) <= availableSeconds) return;
+            Blend = CharacterBlendDuration.Seconds(availableSeconds);
+            if (availableSeconds <= 0f) Command = CharacterAnimationPlaybackCommand.Play;
+        }
+
         // 延续原图的部位与蒙版，从已显示的素材时刻重建同素材声部。
         internal CharacterAnimationLayerPlan(in CharacterAnimationLayerPlan source, in CharacterLayerObservation seen,
             CharacterClipPlayback clips,

@@ -12,13 +12,16 @@ namespace ThreeC.CharacterBehavior
         public Pose LocalAnchor;
         public CharacterFootProbeMotion ProbeMotion;
         public CharacterFootPlant FootPlant;
+        public CharacterFootPlant.LandingCheck Landing;
         public float RequiredModelDrop;
 
         // 放弃当前平台上的锁点和踏步历史，后续探测仍使用连续运动采样。
         public void Release()
         {
             Locked = false;
+            LocalAnchor = default;
             FootPlant = default;
+            RequiredModelDrop = 0f;
         }
     }
 

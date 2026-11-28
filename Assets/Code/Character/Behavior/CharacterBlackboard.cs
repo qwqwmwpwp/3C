@@ -29,6 +29,7 @@ namespace ThreeC.CharacterBehavior
         internal readonly Vector3 Start;
         internal readonly float Duration;
         private readonly float turnSpeed;
+        private readonly bool containsExternalMotion;
         internal readonly double Time, UnityFixedTime;
         internal readonly long Number;
         internal bool IsScheduled => Duration > 0f;
@@ -40,13 +41,16 @@ namespace ThreeC.CharacterBehavior
             var displacement = actual.Position - Start;
             var facing = actual.Rotation * Vector3.forward;
             var history = previous.SimulationVersion == version ? previous.Ground : default;
-            var observation = GroundDrive.Observe(actual.Velocity, displacement, Duration, actual.Contacts, history, facing, turnSpeed);
-            return new CharacterControllerFrameResult(Behavior, Input, Duration, displacement, actual.Contacts, facing, version, observation, Number);
+            // 混合步只结算一次刚体，无法拆出普通移动独有的位移与制动量。
+            var observation = containsExternalMotion ? default : GroundDrive.Observe(actual.Velocity, displacement,
+                Duration, actual.Contacts, history, facing, turnSpeed);
+            return new CharacterControllerFrameResult(Behavior, Input, Duration, displacement, actual, containsExternalMotion, version, observation, Number);
         }
 
         // 锁定步起点、输入和行为结果，等待本次物理求解完成。
         internal CharacterPendingPhysicsStep(CharacterBehaviorFrameResult behavior, CharacterGroundDrive groundDrive,
-            CharacterInputSnapshot input, Vector3 start, float duration, double time, long number, double unityFixedTime, float turnSpeed)
+            CharacterInputSnapshot input, Vector3 start, float duration, double time, long number, double unityFixedTime,
+            float turnSpeed, bool containsExternalMotion)
         {
             Behavior = behavior;
             GroundDrive = groundDrive;
@@ -54,6 +58,7 @@ namespace ThreeC.CharacterBehavior
             Start = start;
             Duration = duration;
             this.turnSpeed = turnSpeed;
+            this.containsExternalMotion = containsExternalMotion;
             Time = time;
             UnityFixedTime = unityFixedTime;
             Number = number;
@@ -177,11 +182,12 @@ namespace ThreeC.CharacterBehavior
         internal void InitializeRegistration(CharacterProfile source, bool allowGuard) =>
             registration = ReadRegistration(source, allowGuard);
 
-        internal CharacterBehaviorFlow CreateForecastFlow() => CharacterBehaviorFlow.ForCharacter(registration, snapshot: true);
+        // 按已注册的角色行为装配一份独立的预测流程。
+        internal CharacterBehaviorFlow CreateForecastFlow() => CharacterBehaviorAssembly.ForCharacter(registration, snapshot: true);
 
         // 从本角色的注册捕获一次任务工厂，已复用的帧末流程只提供运行状态。
-        internal Func<CharacterBehaviorFlow> CaptureForecastFactory(bool allowSharedAttack) =>
-            registration.CaptureForecastFactory(allowSharedAttack);
+        internal Func<CharacterBehaviorFlow> CaptureForecastFactory() =>
+            registration.CaptureForecastFactory();
 
         internal CharacterBehaviorRegistration ResolveRegistration(CharacterProfile source, bool allowGuard) =>
             registration ?? ReadRegistration(source, allowGuard);

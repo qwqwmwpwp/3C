@@ -12,7 +12,9 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 26ed6494d5154152ad6e2151831258ef, type: 3}
   m_Name: 盾牌基础动画组
   m_EditorClassIdentifier:
-  Schema: {fileID: 11400000, guid: 04796e8c8bb74eeabc8f655623e95f86, type: 2}
+  Schema: {fileID: 11400000, guid: 68a404d3cb9145559a169be5170131c5, type: 2}
+  AdditionalPlaybackCurves:
+  - IKLeftHand
   Layers:
   - Mask: {fileID: 31900000, guid: 0da4119d6955e5f488cf931257435553, type: 2}
     Additive: 0
@@ -74,18 +76,6 @@ MonoBehaviour:
   - Path: Upper Body.shield_raise
     Clip: {fileID: 740381002100001, guid: 7739bed5bb55d074cbf73297d850ce47, type: 3}
     Layer: 1
-    Speed: 1
-  - Path: Lower Body.light_attack
-    Clip: {fileID: -7391068719408809722, guid: f935b9f1d197ae64fa23d312530efa23, type: 3}
-    Layer: 0
-    Speed: 1
-  - Path: Lower Body.light_attack_2
-    Clip: {fileID: -4705555360703855209, guid: 0c17a750330e6e04c9685ac96f8e0351, type: 3}
-    Layer: 0
-    Speed: 1
-  - Path: Lower Body.heavy_attack
-    Clip: {fileID: -5630466525676994369, guid: 28c7be177e10c4c4cafe6fa3949cb723, type: 3}
-    Layer: 0
     Speed: 1
   - Path: Lower Body.Actions.idle
     Clip: {fileID: 2076941017338654744, guid: 315ac933a0551744a837e93af3d25704, type: 3}

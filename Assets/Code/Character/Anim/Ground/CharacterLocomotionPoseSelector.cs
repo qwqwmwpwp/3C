@@ -70,7 +70,8 @@ namespace ThreeC.CharacterBehavior
             var timing = overlay.Timing;
             bool coversFeet = overlay.IsValid || overlayWeight > 0f || projectedLower > 0f;
             bool matchRecovery = timing.Sample.Valid && seen.Overlay.Ready && overlay.Playback == previous.Overlay.Demand.Playback &&
-                overlayWeight < 1f && owners.FullBody.IsLocomotion && !owners.LowerBody.IsValid && projectedLower <= 0f &&
+                (overlayWeight < 1f || timing.Sample.Releasing) && owners.FullBody.IsLocomotion &&
+                !owners.LowerBody.IsValid && projectedLower <= 0f &&
                 resources.LayerWeight(CharacterAnimationSource.LowerBody) <= 0f &&
                 timing.Sample.Fading;
             return new CharacterPoseOwners(owners, lower, coversFeet, matchRecovery);
@@ -86,7 +87,7 @@ namespace ThreeC.CharacterBehavior
 #endif
             var fullBody = owners.Selection.FullBody;
             matcher.Input = input;
-            matcher.PrepareReturn(input.Forecast, input.Time, fullBody, owners.LowerCoversFeet, owners.MatchRecovery, input.Motion, input.Feet,
+            matcher.PrepareReturn(fullBody, owners.LowerCoversFeet, owners.MatchRecovery, input.Motion, input.Feet,
                 input.Context, intent.Phase);
             var release = DecideRelease(intent, fullBody, owners.LowerCoversFeet, seen, committedPlan, input.Motion.ActualSpeed);
             var match = matcher.Evaluate(intent, fullBody, owners.LowerCoversFeet, owners.MatchRecovery, seen, committedPlan,
@@ -162,6 +163,13 @@ namespace ThreeC.CharacterBehavior
                 (candidate.Owners.LowerCoversFeet && (!candidate.Owners.MatchRecovery || match.Choice == CharacterMatchChoice.Stop)))
                 match = default;
             var full = SelectLayer(owners.FullBody, seen.Full, last.FullBody, useMovingVariant, match, seen.LeftSupport);
+            var release = owners.Overlay.Timing.Sample;
+            if (release.Releasing && owners.FullBody.IsLocomotion && !last.FullBody.Demand.IsLocomotion)
+            {
+                float remaining = resources.LayerWeight(CharacterAnimationSource.FullBodyOverlay) >= 1f
+                    ? 0f : Mathf.Max(0f, (float)(release.Clock.ReleaseEnd - release.Time));
+                full = new CharacterAnimationLayerPlan(full, seen.Full.SourceLength, remaining);
+            }
             if (match.Choice == CharacterMatchChoice.Continue && full.Binding.IsStop)
                 entryVelocity = last.StopPose.EntryVelocity;
             var upper = actions.Select(owners.UpperBody, last.UpperBody, useMovingVariant);

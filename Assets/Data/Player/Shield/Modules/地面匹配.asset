@@ -18,11 +18,25 @@ MonoBehaviour:
   matchTurnAngle: 55
   candidates: {fileID: 11400000, guid: f71b5f5e179f45e2a9501b74a39e028a, type: 2}
   costs:
-    HistorySeconds: 0.1
-    HistoryWeight: 0.3
-    PelvisWeight: 1.5
-    NearWindow: 0.15
-    FarWindow: 0.3
+    ContactScale: 1
+    PaceScale: 0.7071068
+    StopDistanceScale: 0.5
+    Start:
+      Contact: 1
+      Pace: 1
+    Cycle:
+      Contact: 1
+      Pace: 1
+    Turn:
+      Contact: 1
+      Pace: 1
+    Stop:
+      Contact: 1
+      Pace: 1
+      StopDistance: 1
+    Transition:
+      Contact: 1
+      Pace: 1
   paceLimits:
     Walk: {x: 0.8, y: 1.2}
     Run: {x: 0.8, y: 1.2}

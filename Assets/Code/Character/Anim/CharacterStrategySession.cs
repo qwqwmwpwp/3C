@@ -12,15 +12,14 @@ namespace ThreeC.CharacterBehavior
         void Capture(CharacterPosePipeline pose, in CharacterFootObservation feet);
         // 在主线程刷新可播放片段的长度。
         void BindClips();
-        // 判断固定步是否需要等待最终预测。
+        // 判断固定步是否需要源帧封存的预测参与步态判断。
         bool NeedsForecast(in CharacterAnimationMotion motion, in CharacterAnimationMovement frame);
-        // 读取该步的专用地面投影，其他策略始终直接收到运动事实。
-        CharacterGroundTrajectory StepTrajectory(in CharacterAnimationMovement frame);
-        // 为需要预测的固定步独立取用其原始结算时刻。
-        CharacterAnimationMotion ProjectStep(in CharacterAnimationMovement frame, in CharacterAnimationMotion motion,
-            double time, in CharacterPresentationInput captured);
-        // 在同帧重选之前推进一次表现时钟。
-        void BeginFrame(in CharacterPresentationInput input);
+        // 准备一次地面选姿所用的意图视图，保持固定步观测与普通动作仲裁独立。
+        CharacterAnimationRequest GroundIntent(in CharacterPresentationInput input);
+        // 根据已准备的地面观测选择并暂存候选。
+        CharacterBasePoseSelection SelectGroundPose();
+        // 准备本次姿态观测；同一源帧重采时保留已推进的表现时钟。
+        void BeginFrame(in CharacterPresentationInput input, bool advanceTime);
         // 清除地面采样历史，保留已有运动覆盖及其语义实例。
         void InvalidateMotion();
         // 装配新资源后接续仍获准的覆盖实例。
@@ -100,6 +99,11 @@ namespace ThreeC.CharacterBehavior
         internal void Select(in CharacterPresentationInput input, in CharacterPlaybackObservation seen,
             in CharacterAnimationPlaybackPlan previous, CharacterAnimationComposer composer)
         {
+            if (Detail != null)
+            {
+                SelectGround(input, seen, previous, composer);
+                return;
+            }
             Owners = composer.Preview(Instance.GetIntent());
             bool moving = input.Motion.WorldVelocity.sqrMagnitude > 0.01f;
             var upper = actions.Select(Owners.UpperBody, previous.UpperBody, moving);
@@ -112,18 +116,22 @@ namespace ThreeC.CharacterBehavior
                 shared + (1f - shared) * arms, shared + (1f - shared) * legs);
             var facts = new CharacterBasePoseInput(input.Frame, input.Context, input.Motion, input.Trajectory, input.Time,
                 input.DeltaTime, seen, occupancy, input.Bones);
-            Detail?.Prepare(input, Owners, seen, previous, composer);
             Selection = Instance.SelectPose(facts);
-            if (Detail != null)
-            {
-                Plan = Detail.Plan;
-                Owners = Detail.Owners;
-                PoseMotion = Detail.PoseMotion;
-                return;
-            }
             PoseMotion = input.Motion;
             var full = SelectBase(previous.FullBody);
             Plan = new CharacterAnimationPlaybackPlan(full, lower, upper, overlay, null, null, false, 1f, default, default);
+        }
+
+        // 在已封存的动作归属和播放观察上重算地面候选，保留动作时钟与固定步历史。
+        internal void SelectGround(in CharacterPresentationInput input, in CharacterPlaybackObservation seen,
+            in CharacterAnimationPlaybackPlan previous, CharacterAnimationComposer composer)
+        {
+            var owners = composer.Preview(Detail.GroundIntent(input));
+            Detail.Prepare(input, owners, seen, previous, composer);
+            Selection = Detail.SelectGroundPose();
+            Plan = Detail.Plan;
+            Owners = Detail.Owners;
+            PoseMotion = Detail.PoseMotion;
         }
 
         // 检查最终状态属于当前装配，使用策略指定的入点与秒数混合。

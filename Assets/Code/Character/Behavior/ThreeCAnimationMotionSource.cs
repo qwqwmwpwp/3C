@@ -22,7 +22,8 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 提取与动画选择有关的许可和运动覆盖，过滤其余游戏逻辑。
-        internal static CharacterAnimationContext FromBehavior(in CharacterBehaviorFrameResult behavior, string motionOverrideKey)
+        internal static CharacterAnimationContext FromBehavior(in CharacterBehaviorFrameResult behavior,
+            in CharacterInputSnapshot input, string motionOverrideKey)
         {
             return new CharacterAnimationContext
             {
@@ -30,22 +31,27 @@ namespace ThreeC.CharacterBehavior
                 MoveApproved = behavior.MoveApproved,
                 MoveEnded = behavior.MoveEnded,
                 CanStartMoving = behavior.MoveApproved && behavior.OrdinarySpeedLimit > 0f,
-                MotionSource = behavior.DisplacementSource switch
+                MotionSource = behavior.DisplacementProvider switch
                 {
-                    CharacterDisplacementSource.BasicMovement => AnimationMotionSource.Locomotion,
-                    CharacterDisplacementSource.Dash => AnimationMotionSource.Override,
-                    CharacterDisplacementSource.None => AnimationMotionSource.None,
+                    CharacterBehaviorId.Move => AnimationMotionSource.Locomotion,
+                    CharacterBehaviorId.Dash => AnimationMotionSource.Override,
+                    CharacterBehaviorId.None => AnimationMotionSource.None,
                     _ => AnimationMotionSource.Other
                 },
                 OverrideKey = behavior.DashActive ? motionOverrideKey : null,
                 OverrideStarted = behavior.DashStarted,
                 ActionActive = behavior.Attack.InstanceId != 0,
+                ReleasingToLocomotion = behavior.Attack.RecoveryMoveAt.HasValue &&
+                    (behavior.ActiveBehaviors & CharacterBehaviorId.Attack) != 0,
+                MoveDirection = input.Direction,
+                RequestedGait = ToGait(input.Gait),
                 RecoversMovement = behavior.ActionMotion.RecoversMovement
             };
         }
 
         // 将同一已结算固定步的位移、输入意图、地面参数和步态准入标志一起提交。
-        internal CharacterAnimationMovement FromFrame(in CharacterControllerFrameResult frame, string motionOverrideKey, bool preserveEntryGait = false)
+        internal CharacterAnimationMovement FromFrame(in CharacterControllerFrameResult frame, float horizon,
+            string motionOverrideKey, bool preserveEntryGait = false)
         {
             if (frame.FrameNumber <= 0) return default;
             return new CharacterAnimationMovement
@@ -56,14 +62,20 @@ namespace ThreeC.CharacterBehavior
                 ActualDisplacement = frame.ActualDisplacement,
                 ExpectedDisplacement = frame.ExpectedDisplacement,
                 Facing = frame.FacingDirection,
+                WorldPose = frame.WorldPose,
+                SolvedVelocity = frame.SolvedVelocity,
+                HasDynamicContact = frame.HasDynamicContact,
+                ExternallyControlled = frame.ContainsExternalMotion,
                 ExpectedFacing = FacingIntent(frame),
                 MoveDirection = frame.Input.Direction,
                 Gait = ToGait(frame.Input.Gait),
                 Contacts = frame.CollisionFlags,
-                Context = FromBehavior(frame.Behavior, motionOverrideKey),
+                Context = FromBehavior(frame.Behavior, frame.Input, motionOverrideKey),
                 PreserveEntryGait = preserveEntryGait,
                 SuppressForecastProjection = !frame.Ground.IsValid,
-                GroundProjection = CaptureGround(frame)
+                Trajectory = GroundFacts(frame.Ground),
+                StepProjection = CaptureGround(frame, horizon),
+                AnticipatesMovementReturn = !frame.ContainsExternalMotion && frame.Behavior.DashActive
             };
         }
 
@@ -81,13 +93,19 @@ namespace ThreeC.CharacterBehavior
         private static Vector3? PlanarHeading(Vector2 direction) => direction.sqrMagnitude > 0.000001f
             ? new Vector3(direction.x, 0f, direction.y) : (Vector3?)null;
 
+        // 复制本步实测制动事实，短时步频速度可由动画独立前瞻更新。
+        private static CharacterGroundTrajectory GroundFacts(in CharacterGroundObservation ground) =>
+            ground.IsValid ? new CharacterGroundTrajectory(ground.GroundVelocity, ground.IsBraking, ground.IsBrakeLeadIn,
+                ground.IsBrakeObstructed, ground.InitialStopDistance, ground.InitialStopSeconds, ground.ActualStopTravel,
+                ground.MainBrakeTravel, ground.RemainingStopDistance, ground.RemainingStopSeconds) : default;
+
         // 以连续步号保存只写一次的地面参数，批次可跨帧持有任意已经提交的槽位。
-        private IAnimationGroundProjection CaptureGround(in CharacterControllerFrameResult frame)
+        private IAnimationStepProjection CaptureGround(in CharacterControllerFrameResult frame, float horizon)
         {
-            if (!frame.Ground.IsValid) return null;
+            if (!frame.Ground.IsValid || horizon <= 0f) return null;
             if (groundBlock == null || !groundBlock.CanAppend(frame.FrameNumber))
                 groundBlock = new GroundProjection(frame.FrameNumber);
-            groundBlock.Append(frame.Ground);
+            groundBlock.Append(frame.Ground.Prediction, horizon);
             return groundBlock;
         }
 
@@ -104,10 +122,10 @@ namespace ThreeC.CharacterBehavior
             return new AnimationTrajectoryPublication(published != null, forecast);
         }
 
-        // 在求解时冻结驱动值，并在匹配库实际请求的窗口上重算投影。
-        private sealed class GroundProjection : IAnimationGroundProjection
+        // 在求解时冻结驱动值，按指定的单个时刻推算世界运动。
+        private sealed class GroundProjection : IAnimationStepProjection
         {
-            private readonly CharacterGroundObservation[] steps = new CharacterGroundObservation[32];
+            private readonly (CharacterGroundPrediction prediction, float horizon)[] steps = new (CharacterGroundPrediction, float)[32];
             private readonly long first;
             private int written;
 
@@ -118,26 +136,26 @@ namespace ThreeC.CharacterBehavior
             internal bool CanAppend(long frame) => written < steps.Length && frame == first + written;
 
             // 发布前写入该步一次，后续采样可与其他槽位的追加并行。
-            internal void Append(in CharacterGroundObservation ground) => steps[written++] = ground;
+            internal void Append(in CharacterGroundPrediction prediction, float horizon) => steps[written++] = (prediction, horizon);
 
-            // 同窗查询保存原始求解器的制动距离、朝向积分与时间尺度。
-            public CharacterGroundTrajectory Project(long frameNumber, Vector2 windows)
+            // 从实际步末世界姿态出发，按冻结的地面驱动参数采样一个未来时刻。
+            public bool TrySample(long frameNumber, float secondsAhead, in AnimationTrajectorySample origin,
+                out AnimationTrajectorySample sample)
             {
+                sample = origin;
                 long offset = frameNumber - first;
-                if (offset < 0 || offset >= steps.Length) return default;
-                ref readonly var ground = ref steps[(int)offset];
-                if (!ground.IsValid) return default;
-                var sample = ground.Prediction.Sample(CharacterGroundTrajectory.LookAheadSeconds, windows.x, windows.y);
-                var match = new CharacterMatchTrajectory(sample.NearTravel, sample.FarTravel, ground.Prediction.Facing,
-                    sample.NearYaw, sample.FarYaw, windows);
-                return new CharacterGroundTrajectory(sample.Velocity, ground.IsBraking, ground.IsBrakeLeadIn, ground.IsBrakeObstructed,
-                    ground.InitialStopDistance, ground.InitialStopSeconds, ground.ActualStopTravel, ground.MainBrakeTravel,
-                    ground.RemainingStopDistance, ground.RemainingStopSeconds, match);
+                if (offset < 0 || offset >= steps.Length) return false;
+                ref readonly var step = ref steps[(int)offset];
+                if (secondsAhead > step.horizon || !step.prediction.TrySample(secondsAhead, out var velocity, out var travel, out float yaw)) return false;
+                sample.Position += travel;
+                sample.Rotation = Quaternion.AngleAxis(yaw, Vector3.up) * origin.Rotation;
+                sample.Velocity = velocity;
+                return true;
             }
         }
 
         // 只读转接一个已经完成且从此不再写入的预测版本。
-        private sealed class ForecastSnapshot : IAnimationTrajectorySnapshot
+        private sealed class ForecastSnapshot : IAnimationTrajectorySnapshot, IAnimationTrajectoryLimits
         {
             internal readonly CharacterMovementForecast Source;
             public long Version => Source.Version;
@@ -162,6 +180,11 @@ namespace ThreeC.CharacterBehavior
                 return found;
             }
 
+            // 指明越界发生在动态接触截断之后，或在普通预测的时间范围以外。
+            public string FailureAt(double time) =>
+                Source.EnvironmentLimited && time > Source.StartTime + Source.ValidSeconds
+                    ? "动态接触截断了预测" : "超出预测的可信时段";
+
             // 从同一预测点读取空间量与动画归属假设。
             private static AnimationTrajectorySample Convert(in CharacterForecastSample source) => new AnimationTrajectorySample
             {
@@ -171,7 +194,7 @@ namespace ThreeC.CharacterBehavior
                 Gait = ToGait(source.Gait),
                 ExternallyControlled = source.ExternallyControlled,
                 AnticipatesMovementReturn = source.AnticipatesMovementReturn,
-                IsLocomotion = source.MoveApproved && (source.Behaviors & CharacterBehaviorId.Dash) == 0
+                IsLocomotion = !source.ExternallyControlled && source.MoveApproved && (source.Behaviors & CharacterBehaviorId.Dash) == 0
             };
         }
     }

@@ -34,8 +34,6 @@ namespace ThreeC.CharacterBehavior
             if (track.BrakeSeconds < 0f || track.IsStop && (track.Side == GroundTrackSide.Either ||
                 track.BrakeSeconds <= track.FirstEntrySeconds || track.BrakeSeconds > track.ExitTime))
                 throw new InvalidOperationException("收步需要承重脚，以及入点后、退出前的主制动标记。");
-            if (!track.IsLoop && !track.IsStop && track.LastEntrySeconds + CharacterMatchTrajectory.FarSeconds > track.Seconds + TimeTolerance)
-                throw new InvalidOperationException("末入点之后必须覆盖远端预测时间窗。");
             if (track.Use == GroundMotionUse.Transition && (track.FromGait == GroundTrackGait.Any ||
                 track.Gait == GroundTrackGait.Any || track.FromGait == track.Gait || track.PathSource == GroundPathSource.Straight))
                 throw new InvalidOperationException("换步需要不同的来源与目标步态及有效速度轨迹。");
@@ -58,8 +56,8 @@ namespace ThreeC.CharacterBehavior
             {
                 var pose = track.Poses[i];
                 if (!Finite(pose.Left) || !Finite(pose.Right) || !Finite(pose.LeftVelocity) || !Finite(pose.RightVelocity) ||
-                    !Unit(pose.Contact.x) || !Unit(pose.Contact.y) || pose.HasPelvis != 0 && !Finite(pose.Pelvis))
-                    throw new InvalidOperationException($"{track.TimeAt(i):F3}s 的脚位、脚速、接触值或骨盆位置无效。");
+                    !Unit(pose.Contact.x) || !Unit(pose.Contact.y))
+                    throw new InvalidOperationException($"{track.TimeAt(i):F3}s 的脚位、脚速或接触值无效。");
                 float time = track.TimeAt(i);
                 if ((!track.IsLoop || i < track.Poses.Length - 1) && time >= track.FirstEntrySeconds &&
                     time <= track.LastEntrySeconds + 0.00001f && (!track.IsStop || time < track.BrakeSeconds)) hasEntry = true;
@@ -92,6 +90,45 @@ namespace ThreeC.CharacterBehavior
             if (track.IsLoop) AddLoopWarnings(track, warnings);
             if (track.Use == GroundMotionUse.Turn || track.IsLoop && track.TurnDegrees > 0f)
                 AddTurnWarnings(track, warnings);
+        }
+
+        // 按匹配器的非循环首尾边界审计各用途的原速入点，实际播放倍率由运行时复核。
+        internal static void AddPathWarnings(CharacterMotionTrack track, GroundPathChannel[] channels, ICollection<string> warnings)
+        {
+            if (track.IsLoop || channels == null || channels.Length == 0) return;
+            foreach (GroundMotionUse use in Enum.GetValues(typeof(GroundMotionUse)))
+            {
+                if (use == GroundMotionUse.Any ||
+                    !new GroundPoseQuery(use, track.Gait, 0f, from: track.FromGait).AllowsUse(track)) continue;
+                int entries = 0, complete = 0;
+                var covered = new int[channels.Length];
+                for (int j = 0; j < track.Poses.Length; j++)
+                {
+                    float time = track.TimeAt(j);
+                    if (time < track.FirstEntrySeconds || time > track.LastEntrySeconds + 0.00001f ||
+                        track.IsStop && time >= track.BrakeSeconds) continue;
+                    entries++;
+                    bool hasRequired = true;
+                    for (int i = 0; i < channels.Length; i++)
+                    {
+                        var c = channels[i];
+                        if (!c.Applies(use)) continue;
+                        if (GroundMotionPath.Covers(track, time, c.Time, 1f)) covered[i]++;
+                        else if (!c.Optional) hasRequired = false;
+                    }
+                    if (hasRequired) complete++;
+                }
+                if (entries == 0) continue;
+                if (complete == 0)
+                    warnings.Add($"{use} · 原速下没有同时覆盖所有必需轨迹通道的入点。");
+                for (int i = 0; i < channels.Length; i++)
+                {
+                    var c = channels[i];
+                    if (!c.Applies(use) || covered[i] == entries || !c.Optional && covered[i] > 0) continue;
+                    string level = c.Optional ? "辅助" : "必需";
+                    warnings.Add($"{use} · {level}轨迹 #{i} {c.Kind} @ {c.Time:F3}s · 原速覆盖 {covered[i]}/{entries} 个入点。");
+                }
+            }
         }
 
         // 检查标记的承重脚能否贯穿入点窗口及主制动时刻。

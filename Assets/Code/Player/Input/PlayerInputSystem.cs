@@ -10,8 +10,12 @@ namespace ThreeC.Player
     {
         private static PlayerInputSystem instance;
         private static ulong nextDashPressId;
-        private GameInput gameInput;
-        private InputActionAsset combatInput;
+        private InputActionAsset actions;
+        private InputAction move;
+        private InputAction walk;
+        private InputAction sprint;
+        private InputAction guard;
+        private InputAction dash;
         private InputAction lightAttack;
         private InputAction heavyAttack;
         private InputAction skill;
@@ -38,6 +42,7 @@ namespace ThreeC.Player
                 new GameObject("玩家输入系统").AddComponent<PlayerInputSystem>();
         }
 
+        // 为当前输入实例绑定所有按键边沿，并统一启用动作资产。
         private void OnEnable()
         {
             if (instance != null && instance != this)
@@ -48,66 +53,68 @@ namespace ThreeC.Player
 
             instance = this;
             DontDestroyOnLoad(gameObject);
-            gameInput ??= new GameInput();
-            gameInput.Player.Dash.performed += RecordDashPress;
-            gameInput.Player.Enable();
-            if (!combatInput)
+            if (!actions && !BindActions())
             {
-                var asset = Resources.Load<InputActionAsset>("PlayerCombat");
-                if (!asset)
-                {
-                    Debug.LogError("缺少玩家战斗输入资源 PlayerCombat。", this);
-                    return;
-                }
-                var combat = Instantiate(asset);
-                var light = combat.FindAction("Combat/LightAttack");
-                var heavy = combat.FindAction("Combat/HeavyAttack");
-                var special = combat.FindAction("Combat/Skill");
-                if (light == null || heavy == null || special == null)
-                {
-                    string missing = light == null ? "LightAttack" : heavy == null ? "HeavyAttack" : "Skill";
-                    Debug.LogError($"玩家战斗输入缺少动作 Combat/{missing}。", this);
-                    Destroy(combat);
-                    return;
-                }
-                combatInput = combat;
-                lightAttack = light;
-                heavyAttack = heavy;
-                skill = special;
+                enabled = false;
+                return;
             }
+            dash.performed += RecordDashPress;
             lightAttack.performed += RecordAttackPress;
-            lightAttack.Enable();
             heavyAttack.performed += RecordAttackPress;
-            heavyAttack.Enable();
             skill.performed += RecordAttackPress;
-            skill.Enable();
+            actions.Enable();
         }
 
+        // 从同一份资源解析移动和战斗动作，完整绑定后才发布可用实例。
+        private bool BindActions()
+        {
+            var source = Resources.Load<InputActionAsset>("GameInput");
+            if (!source)
+            {
+                Debug.LogError("缺少玩家输入资源 GameInput。", this);
+                return false;
+            }
+            var copy = Instantiate(source);
+            try
+            {
+                var player = copy.FindActionMap("Player") ?? throw new System.ArgumentException("缺少 Player 动作图。");
+                move = player.FindAction("Move", true);
+                walk = player.FindAction("Walk", true);
+                sprint = player.FindAction("Sprint", true);
+                guard = player.FindAction("Guard", true);
+                dash = player.FindAction("Dash", true);
+                var combat = copy.FindActionMap("Combat") ?? throw new System.ArgumentException("缺少 Combat 动作图。");
+                lightAttack = combat.FindAction("LightAttack", true);
+                heavyAttack = combat.FindAction("HeavyAttack", true);
+                skill = combat.FindAction("Skill", true);
+                actions = copy;
+                return true;
+            }
+            catch (System.ArgumentException error)
+            {
+                Debug.LogError($"玩家输入资源 GameInput 的动作配置无效：{error.Message}", this);
+                Destroy(copy);
+                return false;
+            }
+        }
+
+        // 注销边沿再统一停用动作，清除上次冲刺编号。
         private void OnDisable()
         {
-            if (gameInput == null)
-                return;
-
-            gameInput.Player.Dash.performed -= RecordDashPress;
-            gameInput.Player.Disable();
+            if (!actions) return;
+            dash.performed -= RecordDashPress;
+            lightAttack.performed -= RecordAttackPress;
+            heavyAttack.performed -= RecordAttackPress;
+            skill.performed -= RecordAttackPress;
+            actions.Disable();
             latestDashPressId = 0;
-            if (lightAttack != null)
-            {
-                lightAttack.performed -= RecordAttackPress;
-                lightAttack.Disable();
-                heavyAttack.performed -= RecordAttackPress;
-                heavyAttack.Disable();
-                skill.performed -= RecordAttackPress;
-                skill.Disable();
-            }
         }
 
+        // 销毁该实例独占的动作副本，并释放单例。
         private void OnDestroy()
         {
-            if (instance == this)
-                instance = null;
-            gameInput?.Dispose();
-            if (combatInput) Destroy(combatInput);
+            if (instance == this) instance = null;
+            if (actions) Destroy(actions);
         }
 
         // 先更新可轮询的冲刺编号，再通知依赖输入边沿的订阅者。
@@ -129,9 +136,8 @@ namespace ThreeC.Player
             if (instance == null || !instance.isActiveAndEnabled)
                 return default;
 
-            var player = instance.gameInput.Player;
-            return new PlayerInputSample(player.Move.ReadValue<Vector2>(), player.Walk.IsPressed(),
-                player.Sprint.IsPressed(), player.Guard.IsPressed(), instance.latestDashPressId);
+            return new PlayerInputSample(instance.move.ReadValue<Vector2>(), instance.walk.IsPressed(),
+                instance.sprint.IsPressed(), instance.guard.IsPressed(), instance.latestDashPressId);
         }
     }
 
@@ -158,9 +164,14 @@ namespace ThreeC.Player
             this.following = following;
         }
 
+        // 检查枚举是否对应一个具体的攻击按键。
+        internal static bool IsValid(AttackButton button) =>
+            button == AttackButton.Light || button == AttackButton.Heavy || button == AttackButton.Skill;
+
+        // 将有效攻击按键追加到新快照并保留原有顺序。
         public AttackButtonPresses With(AttackButton button)
         {
-            if (button == AttackButton.None) return this;
+            if (!IsValid(button)) return this;
             if (First == AttackButton.None) return new AttackButtonPresses(button, null);
             var next = new AttackButton[Count];
             following?.CopyTo(next, 0);

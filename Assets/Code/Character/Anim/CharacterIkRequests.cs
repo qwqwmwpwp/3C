@@ -25,14 +25,17 @@ namespace ThreeC.CharacterBehavior
         private bool Owns(in CharacterAnimationDemand action) => action.Key == ActionKey && action.InstanceId == Instance;
     }
 
-    // 按来源和提供者登记目标请求，保留实例编号以拒绝过期的提交或撤销。
+    // 按来源及提供者即时校验输入，求值只读取源帧末封存的目标登记表。
     internal sealed class CharacterIkRequests
     {
         private readonly Transform owner, skeleton;
         private readonly CharacterIkRequest[] requests = new CharacterIkRequest[4];
         private readonly List<string> sceneKeys = new List<string>(); // 按提供者隔离实例编号，同级保留注册顺序。
         private readonly List<CharacterIkRequest> sceneRequests = new List<CharacterIkRequest>();
-        public int SceneCapacity => sceneRequests.Count;
+        private readonly CharacterIkRequest[] sealedRequests = new CharacterIkRequest[4];
+        private readonly List<CharacterIkRequest> sealedSceneRequests = new List<CharacterIkRequest>();
+        private bool changed;
+        public int SceneCapacity => sealedSceneRequests.Count;
 
         // 记录角色与模型边界，用于过滤自身层级中的场景目标。
         internal CharacterIkRequests(Transform owner, Transform skeleton)
@@ -61,6 +64,7 @@ namespace ThreeC.CharacterBehavior
                 sceneKeys.Add(provider);
                 sceneRequests.Add(request);
             }
+            changed = true;
             return true;
         }
 
@@ -77,25 +81,39 @@ namespace ThreeC.CharacterBehavior
             old.Target = null;
             if (named) sceneRequests[slot] = old;
             else requests[(int)source] = old;
+            changed = true;
             return true;
         }
 
-        // 重置后允许每个提供者重新从初始实例号提交。
+        // 将有改动的通道一次交给读侧，保留登记顺序和下一帧可复用的容量。
+        internal void Seal()
+        {
+            if (!changed) return;
+            Array.Copy(requests, sealedRequests, requests.Length);
+            sealedSceneRequests.Clear();
+            sealedSceneRequests.AddRange(sceneRequests);
+            changed = false;
+        }
+
+        // 硬重置同时撤销读写两侧目标，并允许提供者重新从初始实例号提交。
         public void Clear()
         {
             Array.Clear(requests, 0, requests.Length);
+            Array.Clear(sealedRequests, 0, sealedRequests.Length);
             sceneKeys.Clear();
             sceneRequests.Clear();
+            sealedSceneRequests.Clear();
+            changed = false;
         }
 
         // 判定指定来源是否由显式请求接管。
-        internal bool Active(CharacterIkSource source) => requests[(int)source].Active;
+        internal bool Active(CharacterIkSource source) => sealedRequests[(int)source].Active;
 
         // 将场景默认目标和具名提供者的世界位姿写入本段候选缓冲。
         internal void SampleScene(in CharacterAnimationComposition actions, Transform defaultTarget,
             NativeArray<CharacterIkCandidate> candidates, ref int cursor, ref CharacterIkInput input)
         {
-            ref CharacterIkRequest sceneRequest = ref requests[(int)CharacterIkSource.Scene];
+            ref CharacterIkRequest sceneRequest = ref sealedRequests[(int)CharacterIkSource.Scene];
             Transform target = sceneRequest.Active ? sceneRequest.Target : defaultTarget;
             if (IsExternal(target) && target.gameObject.activeInHierarchy &&
                 Select(CharacterIkSource.Scene, defaultTarget != null, 10, actions, out var scene))
@@ -105,9 +123,9 @@ namespace ThreeC.CharacterBehavior
                 input.Scene = scene;
             }
             input.SceneStart = cursor;
-            for (int i = 0; i < sceneRequests.Count; i++)
+            for (int i = 0; i < sealedSceneRequests.Count; i++)
             {
-                var request = sceneRequests[i];
+                var request = sealedSceneRequests[i];
                 if (!request.Matches(actions) || !IsExternal(request.Target) || !request.Target.gameObject.activeInHierarchy)
                     continue;
                 candidates[cursor++] = new CharacterIkCandidate { Source = CharacterIkSource.Scene, Slot = i + 1,
@@ -121,7 +139,7 @@ namespace ThreeC.CharacterBehavior
         internal bool Select(CharacterIkSource source, bool enabled, int priority, in CharacterAnimationComposition actions,
             out CharacterIkCandidate candidate)
         {
-            CharacterIkRequest request = requests[(int)source];
+            CharacterIkRequest request = sealedRequests[(int)source];
             candidate = new CharacterIkCandidate { Source = source, Instance = request.Active ? request.Instance : 0,
                 ActionBound = (byte)(request.Active && !string.IsNullOrEmpty(request.ActionKey) ? 1 : 0),
                 GripWeight = 1f,

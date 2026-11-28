@@ -2,19 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
-using UnityEditor.SceneManagement;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace ThreeC.AnimationCamera.Editor
 {
-    /// <summary>导入已导出的角色，并基于演出模板创建包含角色与动作的独立镜头测试场景。</summary>
+    /// <summary>预览导入角色的身体动作，并按需将角色和时间轴另存为完整镜头场景。</summary>
     public sealed class UmaCharacterTestWindow : EditorWindow
     {
         private const string CharacterArtFolder = "Assets/Art/AnimCamera";
         private const string TemplateScene = "Assets/Scenes/动画相机测试.unity";
         private const string DefaultTimeline = "Assets/Data/AnimCamera/示例镜头时间轴.asset";
-        private const string TestScenePath = "Assets/Scenes/Uma角色镜头测试.unity";
 
         [SerializeField] private GameObject characterPrefab;
         [SerializeField] private AnimationClip[] clips = Array.Empty<AnimationClip>();
@@ -26,10 +23,13 @@ namespace ThreeC.AnimationCamera.Editor
         private SerializedObject serializedWindow;
         private Vector2 scroll;
         private bool validationDirty = true;
+        private readonly UmaCharacterPreview preview = new UmaCharacterPreview();
+        private string characterError;
         private string validationError;
         private string validationSummary;
         private string result;
 
+        // 打开可重复使用的角色动作预览窗口。
         [MenuItem("Tools/3C/Uma 角色测试")]
         private static void Open()
         {
@@ -55,10 +55,21 @@ namespace ThreeC.AnimationCamera.Editor
             Repaint();
         }
 
+        // 窗口关闭或脚本重载时释放预览资源。
+        private void OnDisable() => preview.Close();
+
+        // 编辑器推进播放中的预览并通知窗口重绘。
+        private void Update()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode) preview.Close();
+            else if (preview.Tick()) Repaint();
+        }
+
+        // 编辑角色与镜头输入，独立显示动作预览及完整场景保存操作。
         private void OnGUI()
         {
             scroll = EditorGUILayout.BeginScrollView(scroll);
-            EditorGUILayout.HelpBox("先在 UmaViewer 加载真实角色与身体动作，再导出角色 unitypackage。这里会复制已有演出场景，保留原场景和已打开场景的未保存修改。", MessageType.Info);
+            EditorGUILayout.HelpBox("导入 UmaViewer 导出的角色后，可在窗口预览身体动作。需要完整镜头时，可另存到 Assets/Scenes。", MessageType.Info);
             bool busy = EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling || EditorApplication.isUpdating;
             using (new EditorGUI.DisabledScope(busy))
             {
@@ -86,7 +97,7 @@ namespace ThreeC.AnimationCamera.Editor
                     }
 
                 serializedWindow.Update();
-                EditorGUILayout.PropertyField(serializedWindow.FindProperty("clips"), new GUIContent("身体动作 Clips", "首个动作作为初始动作；生成场景后可在播放组件中切换。"), true);
+                EditorGUILayout.PropertyField(serializedWindow.FindProperty("clips"), new GUIContent("身体动作 Clips", "在预览区可选择初始动作，保存后仍可通过播放组件切换。"), true);
                 if (serializedWindow.ApplyModifiedProperties()) validationDirty = true;
                 cameraTimeline = (CameraTimelineAsset)EditorGUILayout.ObjectField("镜头时间轴", cameraTimeline, typeof(CameraTimelineAsset), false);
                 lookAtPath = EditorGUILayout.TextField(new GUIContent("注视骨骼路径", "相对 Character 根的路径；留空按 Chest/Spine2/Head 名称查找，找不到时使用网格包围盒中心参考点。"), lookAtPath);
@@ -103,11 +114,20 @@ namespace ThreeC.AnimationCamera.Editor
                 if (validationDirty)
                 {
                     validationError = ValidateInputs(out validationSummary);
+                    if (characterError != null) preview.Close();
                     validationDirty = false;
                 }
                 EditorGUILayout.HelpBox(validationError ?? validationSummary, validationError != null ? MessageType.Warning : MessageType.Info);
+                using (new EditorGUI.DisabledScope(characterError != null))
+                    if (!preview.IsOpen && GUILayout.Button("预览角色动作")) preview.Open();
+                if (preview.IsOpen && !busy && characterError == null)
+                {
+                    try { preview.Draw(characterPrefab, clips, loopClip, inPlace, motionRootPath); }
+                    catch (ExitGUIException) { throw; }
+                    catch (Exception error) { preview.Close(); result = "预览失败：" + error.Message; }
+                }
                 using (new EditorGUI.DisabledScope(validationError != null))
-                    if (GUILayout.Button("创建测试场景")) CreateTestScene();
+                    if (GUILayout.Button("另存完整镜头场景…")) SaveSceneCopy();
             }
 
             if (busy) EditorGUILayout.HelpBox("请在编辑模式且脚本编译、资源导入完成后操作。", MessageType.Info);
@@ -162,7 +182,23 @@ namespace ThreeC.AnimationCamera.Editor
             return found.ToArray();
         }
 
+        // 分别检查角色动作和镜头模板，保持动作预览可独立使用。
         private string ValidateInputs(out string summary)
+        {
+            characterError = ValidateCharacter(out summary);
+            if (characterError != null) return characterError;
+            if (!string.IsNullOrEmpty(lookAtPath) && !characterPrefab.transform.Find(lookAtPath)) return "注视骨骼路径不存在：" + lookAtPath;
+            if (cameraTimeline == null || !EditorUtility.IsPersistent(cameraTimeline)) return "请选择已保存的镜头时间轴资产。";
+            if (!cameraTimeline.TryValidate(out string timelineError)) return "镜头时间轴无效：" + timelineError;
+            if (AssetDatabase.LoadAssetAtPath<SceneAsset>(TemplateScene) == null) return "未找到镜头模板：" + TemplateScene;
+            var root = characterPrefab.transform;
+            var target = string.IsNullOrEmpty(lookAtPath) ? UmaCharacterSceneBuilder.FindPreferredLookAt(root) : root.Find(lookAtPath);
+            summary += "\n镜头注视点：" + (target ? AnimationUtility.CalculateTransformPath(target, root) : "网格包围盒中心");
+            return null;
+        }
+
+        // 核对角色蒙皮、动作绑定和原地运动骨骼，供预览与场景生成共用。
+        private string ValidateCharacter(out string summary)
         {
             summary = null;
             if (characterPrefab == null)
@@ -223,17 +259,8 @@ namespace ThreeC.AnimationCamera.Editor
                 if (clipError != null) return "动作 " + i + "：" + clipError;
             }
 
-            if (!string.IsNullOrEmpty(lookAtPath) && !paths.ContainsKey(lookAtPath)) return "Look-at 骨骼路径不存在于所选 prefab：" + lookAtPath;
             if (inPlace && !string.IsNullOrEmpty(motionRootPath) && !paths.ContainsKey(motionRootPath)) return "Motion Root 路径不存在于所选 prefab：" + motionRootPath;
-            if (cameraTimeline == null || !EditorUtility.IsPersistent(cameraTimeline)) return "请选择已保存的镜头时间轴资产。";
-            if (!cameraTimeline.TryValidate(out string timelineError)) return "镜头时间轴无效：" + timelineError;
-            if (AssetDatabase.LoadAssetAtPath<SceneAsset>(TemplateScene) == null) return "未找到用于复制的原演出场景：" + TemplateScene;
-
-            Transform automaticTarget = FindPreferredLookAt(root);
-            string chosen = !string.IsNullOrEmpty(lookAtPath) ? lookAtPath : automaticTarget != null
-                ? AnimationUtility.CalculateTransformPath(automaticTarget, root) : "网格包围盒中心参考点（未找到 Chest/Head）";
-            summary = validSkins + " 个真实蒙皮网格，" + bones.Count + " 根骨骼，" + clips.Length + " 个已匹配路径的身体动作。\nLook-at：" + chosen
-                + "\n新场景将创建到 " + TestScenePath + "（重名时自动递增）。";
+            summary = $"{validSkins} 个蒙皮网格，{bones.Count} 根骨骼，{clips.Length} 个已匹配的身体动作。";
             return null;
         }
 
@@ -278,212 +305,20 @@ namespace ThreeC.AnimationCamera.Editor
                 || prefix == "localEulerAnglesRaw" || prefix == "localEulerAnglesBaked" || prefix == "localEulerAngles");
         }
 
-        private void CreateTestScene()
+        // 保存前重新核对输入，只有在用户选定新文件名后才复制完整镜头场景。
+        private void SaveSceneCopy()
         {
             validationError = ValidateInputs(out validationSummary);
             if (validationError != null) return;
-            string destination = AssetDatabase.GenerateUniqueAssetPath(TestScenePath);
-            Scene previousActive = SceneManager.GetActiveScene();
-            Scene created = default;
-            bool copied = false;
+            string destination = EditorUtility.SaveFilePanelInProject("另存完整镜头场景", "Uma角色镜头", "unity",
+                "请在 Assets/Scenes 或其子目录选择新的场景名称。", "Assets/Scenes");
+            if (string.IsNullOrEmpty(destination)) return;
             try
             {
-                if (!AssetDatabase.CopyAsset(TemplateScene, destination)) throw new InvalidOperationException("无法复制原演出场景。");
-                copied = true;
-                created = EditorSceneManager.OpenScene(destination, OpenSceneMode.Additive);
-                AnimationCameraPlayer cameraPlayer = FindSingleComponent<AnimationCameraPlayer>(created);
-                Transform anchor = FindNamedTransform(created, "Performance Anchor");
-                Transform oldRoot = FindNamedTransform(created, "UmaViewer Demo Model");
-                if (cameraPlayer == null || anchor == null || oldRoot == null || anchor.IsChildOf(oldRoot))
-                    throw new InvalidOperationException("原演出场景需要唯一 Camera Player、Performance Anchor 和 UmaViewer Demo Model；请先核对模板结构。");
-                UmaViewerModelSample oldSample = oldRoot.GetComponentInChildren<UmaViewerModelSample>(true);
-                Transform oldModel = oldSample != null && oldSample.modelRoot != null ? oldSample.modelRoot.transform : oldRoot;
-
-                GameObject instance = (GameObject)PrefabUtility.InstantiatePrefab(characterPrefab, created);
-                if (instance == null) throw new InvalidOperationException("无法实例化所选角色 prefab。");
-                instance.transform.SetParent(anchor, false); // 保留导出根节点的局部位置、旋转、缩放及层级。
-                UmaCharacterPlayback playback = instance.AddComponent<UmaCharacterPlayback>();
-                playback.player = cameraPlayer;
-                playback.modelRoot = instance;
-                playback.clips = (AnimationClip[])clips.Clone();
-                playback.selectedClip = 0;
-                playback.loopClip = loopClip;
-                playback.inPlace = inPlace;
-                playback.motionRoot = inPlace && !string.IsNullOrEmpty(motionRootPath) ? instance.transform.Find(motionRootPath) : null;
-                if (!playback.SampleAt(0f)) throw new InvalidOperationException("首个动作无法在真实角色上采样，未生成测试场景。");
-
-                Transform lookAt = !string.IsNullOrEmpty(lookAtPath) ? instance.transform.Find(lookAtPath) : FindPreferredLookAt(instance.transform);
-                if (lookAt == null)
-                {
-                    if (!TryGetBounds(instance, out Bounds bounds)) throw new InvalidOperationException("无法从真实模型计算注视参考点。");
-                    GameObject reference = new GameObject("Uma Look-at (Mesh Bounds Center)");
-                    SceneManager.MoveGameObjectToScene(reference, created);
-                    reference.transform.SetParent(instance.transform, false);
-                    reference.transform.position = bounds.center;
-                    lookAt = reference.transform;
-                }
-
-                List<string> notices = new List<string>();
-                RetargetBindings(cameraPlayer, oldRoot, oldModel, instance.transform, anchor, lookAt, notices);
-                cameraPlayer.anchor = anchor;
-                cameraPlayer.lookAtTarget = lookAt;
-                cameraPlayer.timeline = cameraTimeline;
-                ValidateNamedTargets(cameraPlayer);
-                foreach (GameObject sceneRoot in created.GetRootGameObjects())
-                    foreach (UmaViewerModelSample obsolete in sceneRoot.GetComponentsInChildren<UmaViewerModelSample>(true))
-                        DestroyImmediate(obsolete);
-                DestroyImmediate(oldRoot.gameObject);
-
-                if (!playback.SampleAt(0f) || !cameraPlayer.TryEvaluateAt(0f, out _)) // 与运行时一致，先采角色再采镜头。
-                    throw new InvalidOperationException("替换角色后镜头绑定无效，请核对命名目标与镜头轨道。");
-                cameraPlayer.Seek(0f);
-                string scaleNotice = GetScaleNotice(instance);
-                if (!string.IsNullOrEmpty(scaleNotice)) notices.Add(scaleNotice);
-                playback.RestoreModel(); // 保存场景前还原初始姿态，供后续切换动作时重置。
-                EditorSceneManager.MarkSceneDirty(created);
-                if (!EditorSceneManager.SaveScene(created, destination)) throw new InvalidOperationException("新场景保存失败。");
-                if (previousActive.IsValid() && previousActive.isLoaded) SceneManager.SetActiveScene(previousActive);
-                if (!EditorSceneManager.CloseScene(created, true)) throw new InvalidOperationException("新场景已保存，但未能关闭临时加载的副本。");
-                SceneAsset sceneAsset = AssetDatabase.LoadAssetAtPath<SceneAsset>(destination);
-                Selection.activeObject = sceneAsset;
-                EditorGUIUtility.PingObject(sceneAsset);
-                result = "已创建并单独保存 " + destination + "。原场景及其他已打开场景未保存、未关闭。\n双击选中的新场景资产，单独打开后再进入 Play 模式测试。"
-                    + (notices.Count > 0 ? "\n" + string.Join("\n", notices) : "");
-                Debug.Log("[UmaCharacterTest] " + result, sceneAsset);
+                result = UmaCharacterSceneBuilder.Save(TemplateScene, destination, characterPrefab, clips,
+                    preview.InitialClipIndex(clips), cameraTimeline, lookAtPath, loopClip, inPlace, motionRootPath);
             }
-            catch (Exception exception)
-            {
-                // 失败时只清理本次副本，保留已打开场景的未保存修改。
-                if (previousActive.IsValid() && previousActive.isLoaded) SceneManager.SetActiveScene(previousActive);
-                if (created.IsValid() && created.isLoaded) EditorSceneManager.CloseScene(created, true);
-                if (copied) AssetDatabase.DeleteAsset(destination);
-                result = "创建失败：" + exception.Message;
-                Debug.LogError("[UmaCharacterTest] " + result);
-            }
-        }
-
-        private static T FindSingleComponent<T>(Scene scene) where T : Component
-        {
-            T found = null;
-            foreach (GameObject root in scene.GetRootGameObjects())
-                foreach (T candidate in root.GetComponentsInChildren<T>(true))
-                {
-                    if (found != null) return null;
-                    found = candidate;
-                }
-            return found;
-        }
-
-        private static Transform FindNamedTransform(Scene scene, string name)
-        {
-            Transform found = null;
-            foreach (GameObject root in scene.GetRootGameObjects())
-                foreach (Transform candidate in root.GetComponentsInChildren<Transform>(true))
-                    if (candidate.name == name)
-                    {
-                        if (found != null) return null;
-                        found = candidate;
-                    }
-            return found;
-        }
-
-        private static Transform FindPreferredLookAt(Transform root)
-        {
-            // 从实际蒙皮骨骼中选择注视目标，避免误选名为 Head 的网格对象。
-            List<Transform> nodes = new List<Transform>();
-            foreach (SkinnedMeshRenderer skin in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
-                foreach (Transform bone in skin.bones)
-                    if (bone != null && !nodes.Contains(bone)) nodes.Add(bone);
-            string[] preferences = { "Chest", "UpperChest", "Spine2", "Spine_02", "Spine02", "Head" };
-            for (int preference = 0; preference < preferences.Length; preference++)
-                for (int i = 0; i < nodes.Count; i++)
-                    if (string.Equals(nodes[i].name, preferences[preference], StringComparison.OrdinalIgnoreCase)) return nodes[i];
-            for (int i = 0; i < nodes.Count; i++)
-                if (nodes[i].name.IndexOf("chest", StringComparison.OrdinalIgnoreCase) >= 0) return nodes[i];
-            for (int i = 0; i < nodes.Count; i++)
-                if (nodes[i].name.IndexOf("head", StringComparison.OrdinalIgnoreCase) >= 0) return nodes[i];
-            return null;
-        }
-
-        private static void RetargetBindings(AnimationCameraPlayer player, Transform oldRoot, Transform oldModel,
-            Transform newRoot, Transform anchor, Transform lookAt, List<string> notices)
-        {
-            if (IsWithin(player.anchor, oldRoot)) player.anchor = anchor;
-            if (IsWithin(player.lookAtTarget, oldRoot)) player.lookAtTarget = lookAt;
-            if (player.targetBindings == null) return;
-            Transform[] newNodes = newRoot.GetComponentsInChildren<Transform>(true);
-            foreach (CameraTargetBinding binding in player.targetBindings)
-            {
-                if (binding == null || !IsWithin(binding.target, oldRoot)) continue;
-                Transform previous = binding.target;
-                Transform replacement = previous == oldRoot || previous == oldModel ? newRoot : null;
-                if (replacement == null && IsWithin(previous, oldModel))
-                    replacement = newRoot.Find(AnimationUtility.CalculateTransformPath(previous, oldModel));
-                if (replacement == null)
-                {
-                    for (int i = 0; i < newNodes.Length; i++)
-                    {
-                        if (newNodes[i].name != previous.name) continue;
-                        if (replacement != null) { replacement = null; break; }
-                        replacement = newNodes[i];
-                    }
-                }
-                if (replacement == null)
-                {
-                    replacement = lookAt;
-                    notices.Add("命名目标 '" + binding.id + "' 未找到同路径/同名骨骼，已改为所选 Look-at；请在新场景检查该绑定。");
-                }
-                binding.target = replacement;
-            }
-        }
-
-        private static bool IsWithin(Transform target, Transform root)
-        {
-            return target != null && (target == root || target.IsChildOf(root));
-        }
-
-        private static void ValidateNamedTargets(AnimationCameraPlayer player)
-        {
-            List<CameraVectorKey>[] tracks = { player.timeline.positionKeys, player.timeline.lookAtKeys };
-            foreach (List<CameraVectorKey> track in tracks)
-                foreach (CameraVectorKey key in track)
-                {
-                    if (key.reference != CameraVectorReference.Target) continue;
-                    int matches = 0;
-                    if (player.targetBindings != null)
-                        foreach (CameraTargetBinding binding in player.targetBindings)
-                            if (binding != null && binding.id == key.targetId && binding.target != null) matches++;
-                    if (matches != 1) throw new InvalidOperationException("镜头时间轴需要唯一命名目标 '" + key.targetId + "'，请先在原模板中配置该绑定或选择已有兼容时间轴。");
-                }
-        }
-
-        private static bool TryGetBounds(GameObject model, out Bounds bounds)
-        {
-            bounds = default;
-            bool found = false;
-            foreach (Renderer renderer in model.GetComponentsInChildren<Renderer>(true))
-            {
-                if (!(renderer is SkinnedMeshRenderer) && !(renderer is MeshRenderer)) continue;
-                Bounds candidate = renderer.bounds;
-                if (!IsFinite(candidate.center) || !IsFinite(candidate.size) || candidate.size.sqrMagnitude <= 0f) continue;
-                if (found) bounds.Encapsulate(candidate);
-                else { bounds = candidate; found = true; }
-            }
-            return found;
-        }
-
-        private static string GetScaleNotice(GameObject model)
-        {
-            if (!TryGetBounds(model, out Bounds bounds)) return "模型包围盒不可用；请在新场景手动核对比例。";
-            if (bounds.size.y < 0.5f || bounds.size.y > 3f)
-                return "模型高度约 " + bounds.size.y.ToString("0.###") + " Unity 单位，与模板地面/镜头可能不匹配；未改源网格、比例或地面，请在新场景核对。";
-            return null;
-        }
-
-        private static bool IsFinite(Vector3 value)
-        {
-            return !float.IsNaN(value.x) && !float.IsInfinity(value.x) && !float.IsNaN(value.y)
-                && !float.IsInfinity(value.y) && !float.IsNaN(value.z) && !float.IsInfinity(value.z);
+            catch (Exception error) { result = error.Message; }
         }
     }
 }

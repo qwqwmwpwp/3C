@@ -12,8 +12,8 @@ namespace ThreeC.CharacterBehavior
         [ReadOnly] public NativeArray<CharacterIkCandidate> Scenes;
         public NativeArray<CharacterIkState> States;
         public int LeftHand, RightHand;
-        public CharacterFootPlantFrame FootPlant;
-        public byte AdjustModelHeight;
+        public CharacterFootPlantFrame LeftPlant, RightPlant;
+        public byte AdjustModelHeight, ActorGrounded;
         public float AppliedModelDrop, RemainingModelDrop;
         public TransformSceneHandle ProbeBasis;
 
@@ -48,9 +48,13 @@ namespace ThreeC.CharacterBehavior
                 var tip = binding.ReadTip(stream);
                 var ground = CharacterGroundIk.Observe(stream, ProbeBasis, tip.position, warp, rootPivot, legPivot,
                     weights.IsFoot, ref input, ref state.Ground);
+                var plant = weights.Limb == CharacterIkLimb.LeftFoot ? LeftPlant : RightPlant;
+                if (weights.IsFoot && !state.Ground.Landing.Allows(ground, tip.position, input,
+                    plant.ContactFor(weights.Limb, weights.Clip.GroundValue), weights.Clip, ActorGrounded != 0, stream.deltaTime))
+                    input.Ground = default;
                 var hand = i == LeftHand ? left : i == RightHand ? right : default;
                 var best = hand.Selected ? hand.Best : SelectTarget(stream, binding, input, state);
-                var plan = Resolve(stream, binding, weights, input, tip, ground, best, hand, feet, ref state);
+                var plan = Resolve(stream, binding, weights, input, tip, ground, plant, best, hand, feet, ref state);
                 States[i] = state;
                 skeleton.Plans[i] = plan;
             }
@@ -58,10 +62,11 @@ namespace ThreeC.CharacterBehavior
 
         // 仲裁单通道的过渡并应用选中来源的目标规则，生成最终计划和下段承重需求。
         private CharacterIkPlan Resolve(AnimationStream stream, in CharacterIkBinding binding, in CharacterIkWeights weights,
-            in CharacterIkInput input, in Pose tip, in CharacterGroundFootHit ground, in CharacterIkCandidate best,
+            in CharacterIkInput input, in Pose tip, in CharacterGroundFootHit ground, in CharacterFootPlantFrame plant, in CharacterIkCandidate best,
             in CharacterGripIk.HandReference hand, in CharacterFootObservation feet, ref CharacterIkState state)
         {
-            float gate = CharacterGripIk.Permission(best, weights.Permission, ref state);
+            float permission = weights.IsFoot && best.Source == CharacterIkSource.Ground ? weights.Clip.GroundValue : weights.Permission;
+            float gate = CharacterGripIk.Permission(best, permission, ref state);
             float step = CharacterIkDecision.BlendStep(weights, stream.deltaTime);
             bool groundedFoot = weights.IsFoot && state.Source == CharacterIkSource.Ground;
             bool changed = CharacterIkDecision.Advance(best, step, gate, groundedFoot,
@@ -85,7 +90,7 @@ namespace ThreeC.CharacterBehavior
                         length = binding.Measure(stream, tip.position, out hip);
                         reach = new CharacterFootReach(hip, length, CharacterModelHeight.AllowsDrop(ground) ? RemainingModelDrop : 0f);
                     }
-                    target = CharacterGroundIk.Place(best, ground, input.Probes.Up, tip, weights, FootPlant,
+                    target = CharacterGroundIk.Place(best, ground, input.Probes.Up, tip, weights, plant,
                         gate, state.Envelope, stream.deltaTime, reach, ref state.Ground);
                 }
                 CharacterIkDecision.BlendTarget(target, step, ref state);

@@ -1,6 +1,5 @@
 using System;
 using UnityEngine;
-using UnityEngine.Serialization;
 
 namespace ThreeC.CharacterBehavior
 {
@@ -51,7 +50,6 @@ namespace ThreeC.CharacterBehavior
         }
 
         [InspectorName("触发方式")] public CharacterAnimationTrigger Trigger;
-        [FormerlySerializedAs("AttackMove")]
         [InspectorName("单次攻击状态编号"), Tooltip("用于攻击行为的单次映射，0 表示跟随整次行为许可。")]
         public int AttackStateId = 1;
         [InspectorName("进入动作键"), Tooltip("单次模式必填；持续模式下可选，播放完成后转入持续姿势。")]

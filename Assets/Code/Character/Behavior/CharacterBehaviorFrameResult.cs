@@ -4,15 +4,6 @@ using UnityEngine;
 
 namespace ThreeC.CharacterBehavior
 {
-    /// <summary>兼容调用方原有的位移来源分类。附加行为的具体标识见 DisplacementProvider。</summary>
-    public enum CharacterDisplacementSource
-    {
-        None,
-        BasicMovement,
-        Dash,
-        AdditionalBehavior
-    }
-
     /// <summary>单步的执行结果和步末状态。最后一步执行后结束的行为同时出现在执行与结束集合。</summary>
     public readonly struct CharacterBehaviorFrameResult
     {
@@ -21,9 +12,12 @@ namespace ThreeC.CharacterBehavior
         public long FrameNumber { get; }
         internal double StepStartTime => step.StartSeconds;
         internal bool DurationCommitted => step.DurationCommitted;
-        public Vector2 Displacement { get; }
-        public CharacterDisplacementSource DisplacementSource { get; }
-        public CharacterBehaviorId DisplacementProvider => step.DisplacementProvider;
+        internal Vector2 BaseDisplacement { get; }
+        internal CharacterMotionContribution AdditionalMotion => step.AdditionalMotion;
+        internal CharacterForwardMotion ForwardMotion => step.ForwardMotion;
+        internal CharacterBehaviorId BaseProvider => step.DisplacementProvider;
+        public Vector2 Displacement => BaseDisplacement + AdditionalMotion.Displacement;
+        public CharacterBehaviorId DisplacementProvider => BaseProvider != CharacterBehaviorId.None ? BaseProvider : AdditionalMotion.Source;
         public CharacterBehaviorId ExecutedBehaviors => step.Executed;
         public CharacterBehaviorId ActiveBehaviors => step.Active;
         public CharacterBehaviorId StartedBehaviors => step.Started;
@@ -71,14 +65,17 @@ namespace ThreeC.CharacterBehavior
         }
 
         internal CharacterActionMotion ActionMotion => step.Motion;
-        internal Vector2 ActionDisplacement => step.ActionDisplacement;
+        internal Vector2 BaseActionDisplacement => step.ActionDisplacement;
+        internal Vector2 ActionDisplacement => BaseActionDisplacement + AdditionalMotion.Displacement;
         internal bool ActionMotionStarted => step.ActionMotionStarted;
         internal float OrdinaryMovementSeconds => step.OrdinaryMovementSeconds;
+        internal CharacterAttackMovementWindow AttackMovement => step.AttackMovement;
+        internal bool CanResumeOrdinaryMovement => step.CanResumeOrdinaryMovement;
+        internal bool StopsOrdinaryMovement => step.StopsOrdinaryMovement;
         internal float GrantAgeAtStepStart(CharacterBehaviorId id) =>
             step.GrantTimes != null && step.GrantTimes.TryGetValue(id, out double start) ? (float)(step.StartSeconds - start) : 0f;
         /// <summary>本步所有执行行为给出的最紧普通移动目标速限制。无限值表示未限速。</summary>
         public float OrdinarySpeedLimit => step.OrdinarySpeedLimit;
-        public bool DashApproved => DashStarted;
         /// <summary>本步普通移动请求获准。以输入意图为准，碰撞阻挡时仍可获准。</summary>
         public bool MoveApproved { get; }
         public bool DashStarted => (StartedBehaviors & CharacterBehaviorId.Dash) != CharacterBehaviorId.None;
@@ -94,17 +91,20 @@ namespace ThreeC.CharacterBehavior
         public float StaminaRemaining { get; }
         public float DashCooldownRemaining { get; }
 
-        // 将获准的时间片投影为该物理区间实际请求的运动，保留对应行为帧和实例。
+        // 重建本段基础运动与附加位移，未替换的附加分量按原帧保留。
         internal CharacterBehaviorFrameResult WithMotion(Vector2 total, Vector2 action, CharacterActionMotion motion,
-            CharacterBehaviorId provider, float ordinarySeconds, bool moveApproved, bool snap)
+            CharacterBehaviorId provider, float ordinarySeconds, bool moveApproved, bool snap, bool? stopsOrdinaryMovement = null,
+            CharacterMotionContribution? additional = null)
         {
             var result = step;
+            result.AdditionalMotion = additional ?? step.AdditionalMotion;
             result.Motion = motion;
             result.ActionDisplacement = action;
             result.ActionMotionStarted = snap;
             result.DisplacementProvider = provider;
             result.OrdinaryMovementSeconds = ordinarySeconds;
             result.OrdinaryMovementApproved = moveApproved;
+            result.StopsOrdinaryMovement = stopsOrdinaryMovement ?? step.StopsOrdinaryMovement;
             return new CharacterBehaviorFrameResult(FrameNumber, total, result);
         }
 
@@ -115,20 +115,14 @@ namespace ThreeC.CharacterBehavior
         {
         }
 
+        // 汇总本步位移、普通移动许可边沿与结算后的资源。
         internal CharacterBehaviorFrameResult(long frameNumber, Vector2 displacement, bool moveApproved,
             bool previousMoveApproved, Vector2 dashDirection, float staminaRemaining, float dashCooldownRemaining,
             CharacterBehaviorStep step)
         {
             this.step = step;
             FrameNumber = frameNumber;
-            Displacement = displacement;
-            switch (step.DisplacementProvider)
-            {
-                case CharacterBehaviorId.None: DisplacementSource = CharacterDisplacementSource.None; break;
-                case CharacterBehaviorId.Move: DisplacementSource = CharacterDisplacementSource.BasicMovement; break;
-                case CharacterBehaviorId.Dash: DisplacementSource = CharacterDisplacementSource.Dash; break;
-                default: DisplacementSource = CharacterDisplacementSource.AdditionalBehavior; break;
-            }
+            BaseDisplacement = displacement;
             MoveApproved = moveApproved;
             MoveStarted = moveApproved && !previousMoveApproved;
             MoveEnded = !moveApproved && previousMoveApproved;
@@ -185,6 +179,10 @@ namespace ThreeC.CharacterBehavior
         public bool ActionMotionStarted;
         public float OrdinaryMovementSeconds;
         public CharacterAttackState Attack;
+        public CharacterAttackMovementWindow AttackMovement;
+        public CharacterMotionContribution AdditionalMotion;
+        public CharacterForwardMotion ForwardMotion;
+        public bool CanResumeOrdinaryMovement, StopsOrdinaryMovement;
         public bool AttackMoveStarted;
         public bool OrdinaryMovementApproved, PreviousOrdinaryMovementApproved;
         public Vector2 DashDirection;

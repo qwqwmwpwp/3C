@@ -19,7 +19,6 @@ namespace ThreeC.CharacterBehavior
         internal GroundMatchTuning MatchCosts = new GroundMatchTuning();
         internal GroundPaceLimits PaceLimits;
         internal CharacterTransitionProfiles Transitions;
-        internal GroundFeatureLayout FeatureLayout;
         internal GroundCandidatePolicy CandidatePolicy;
         public bool HasGait => Decisions != null && Modules.Gait;
         public bool HasStartTurn => Decisions != null && Modules.StartTurn;
@@ -74,6 +73,17 @@ namespace ThreeC.CharacterBehavior
         public CharacterInertiaBones InertiaBones;
         public float IkTeleportDistance;
         public float WalkableSlope = 45f;
+
+        // 校验配置来源，并以实际模型、控制器步速与可行走坡度完成本次装配。
+        internal static CharacterAnimationConfiguration ForModel(CharacterAnimationConfig source, CharacterModelBindings model,
+            AnimationModuleAssembly assembly, float speed, float slope)
+        {
+            if (!source) throw new System.ArgumentException("动画配置来源缺失或无效，请指定具有动画配置的角色驱动器或动画表现资产。");
+            if (!source.PoseStrategy) throw new System.ArgumentException("动画表现配置缺少基础姿态策略。");
+            var config = source.Bind(model, assembly);
+            config.BindMovement(speed, slope);
+            return config;
+        }
 
         // 固定本次绑定所使用的模块组合，空组合也拥有独立装配。
         internal CharacterAnimationConfiguration(AnimationModuleAssembly modules, CharacterMotionDatabase library)

@@ -78,10 +78,13 @@ namespace ThreeC.CharacterBehavior
 
         private CharacterGroundFootHit center, behind, ahead;
         public Vector3 Up;
-        private float soleHeight;
+        private float soleHeight, stanceHeight;
         private int count;
 
         public CharacterGroundFootHit Center => center;
+
+        // 以角色脚底原点和本通道踝高估算平地站姿，用于识别较低踏面上的悬空距离。
+        internal float HeightAboveStance(Vector3 ankle) => Vector3.Dot(ankle, Up) - stanceHeight;
 
         // 读取某一道探线的物理命中结果。
         private CharacterGroundFootHit Ray(int index) => index == 0 ? center : index == 1 ? behind : ahead;
@@ -94,6 +97,7 @@ namespace ThreeC.CharacterBehavior
         {
             Up = owner.up;
             soleHeight = channel.SoleHeight;
+            stanceHeight = Vector3.Dot(owner.position, Up) + soleHeight;
             motion.Predict(owner, owner.TransformPoint(channel.ProbeOrigin), expectedDt, warp, out var origin, out var step);
             bool inherit = channel.ProbeSlopeLimit < 0f;
             Vector3 supportUp = inherit ? Vector3.up : Up;

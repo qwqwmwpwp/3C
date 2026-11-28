@@ -32,7 +32,7 @@ MonoBehaviour:
   - Name: BlendFromStride
     Expression: "CanStart && PreserveEntry && RequestedGait != Gait.Walk"
   - Name: RunDuringAction
-    Expression: "RequestedGait == Gait.Run && (ActionActive || RecoversMovement)"
+    Expression: "RequestedGait == Gait.Run && ((ActionActive && !ReleasingToLocomotion) || RecoversMovement)"
   branches:
   - Output: 0
     Name: "有效速度"
@@ -108,7 +108,7 @@ MonoBehaviour:
     Value: "Stride.Turn"
   - Output: 9
     Name: "从待机起步"
-    When: "LastGait == Gait.Idle && !FollowsOverride && !RunDuringAction && StartSeconds > 0"
+    When: "LastGait == Gait.Idle && !FollowsOverride && !RunDuringAction && (!ReleasingToLocomotion || Speed <= RunEnter) && StartSeconds > 0"
     Value: "Stride.Start"
   - Output: 9
     Name: "延续短暂动作"

@@ -14,6 +14,7 @@ MonoBehaviour:
   m_EditorClassIdentifier:
   actions:
   - Key: full.light_attack
+    FootGround: {Left: 1, Right: 1}
     Region: 0
     Priority: 80
     StateName: Lower Body.Actions.light_attack
@@ -27,6 +28,7 @@ MonoBehaviour:
       LeftArm: 1
       RightArm: 1
   - Key: full.light_attack_2
+    FootGround: {Left: 1, Right: 1}
     Region: 0
     Priority: 80
     StateName: Lower Body.Actions.light_attack_2
@@ -40,6 +42,7 @@ MonoBehaviour:
       LeftArm: 1
       RightArm: 1
   - Key: full.heavy_attack
+    FootGround: {Left: 1, Right: 1}
     Region: 0
     Priority: 80
     StateName: Lower Body.Actions.heavy_attack
@@ -53,6 +56,7 @@ MonoBehaviour:
       LeftArm: 1
       RightArm: 1
   - Key: full.skill_2
+    FootGround: {Left: 1, Right: 1}
     Region: 0
     Priority: 80
     StateName: Lower Body.Actions.skill_2

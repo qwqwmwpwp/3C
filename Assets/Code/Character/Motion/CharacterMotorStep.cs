@@ -112,11 +112,13 @@ namespace ThreeC.CharacterBehavior
         }
     }
 
-    /// <summary>角色与预测共用的单步速度、步幅和朝向计算。复制值即可独立推演。</summary>
+    /// <summary>维护角色与预测共用的速度归属、步幅与朝向积分状态。</summary>
     internal struct CharacterMotorStep
     {
         private const float RunCadenceDirectionDot = 0.7f;
+        private CharacterAdditiveDrive additive;
         private Vector3 previousBurstVelocity;
+        private Vector3 ordinaryVelocity, lastPlanarVelocity; // 上段普通移动的贡献及同一时刻的总切向速度。
         private CharacterMoveGait? groundMoveGait;
         private Vector3 pendingRunStepStart;
         private Vector3 pendingRunStepDirection;
@@ -126,16 +128,16 @@ namespace ThreeC.CharacterBehavior
         private Vector3 pendingBrakeVelocity;
         private float yawRate; // 世界竖直轴角速度（度/秒），随物理状态一起复制给预测器。
 
-        private Vector3 submittedMean, terminalVelocity;
+        private Vector3 logicalMean, terminalVelocity;
         private bool hasMixedStep;
 
-        // 物理求解器收到整步平均速度，下一步从段末速度接回，沿障碍已削去的速度不再补回。
+        // 从求解后的实际速度恢复逻辑末速，避免补回碰撞已削去的速度。
         internal Vector3 ResumeVelocity(Vector3 solved)
         {
             if (!hasMixedStep) return solved;
             hasMixedStep = false;
-            Vector3 correction = terminalVelocity - submittedMean;
-            Vector3 lost = submittedMean - solved;
+            Vector3 correction = terminalVelocity - logicalMean;
+            Vector3 lost = logicalMean - solved;
             if (lost.sqrMagnitude > 0.000001f)
             {
                 Vector3 axis = lost.normalized;
@@ -148,12 +150,13 @@ namespace ThreeC.CharacterBehavior
             return solved + correction;
         }
 
-        // 暂存多段速度的提交均值和末值；单段步无需作差。
-        internal void RecordSubmittedVelocity(Vector3 mean, Vector3 terminal, bool mixed)
+        // 保存未含抗沿坡重力补偿的逻辑均速和末速，再生成交给求解器的速度。
+        internal Vector3 CompleteStep(Vector3 integrated, Vector3 terminal, Vector3 gravityCompensation, float seconds, bool mixed)
         {
-            submittedMean = mean;
+            logicalMean = integrated / seconds;
             terminalVelocity = terminal;
             hasMixedStep = mixed;
+            return logicalMean + gravityCompensation;
         }
 
         // 中断连续步幅观测，保留已消费的动作速度。
@@ -180,18 +183,42 @@ namespace ThreeC.CharacterBehavior
         internal static Vector2 GroundVelocity(Vector3 velocity, Vector3 ground) =>
             IsGroundSupported(velocity, ground) ? new Vector2(velocity.x, velocity.z) : default;
 
-        internal static Vector3 Target(CharacterBehaviorFrameResult frame, float dt) =>
-            new Vector3(frame.Displacement.x, 0f, frame.Displacement.y) / dt;
+        // 将世界水平位移换算为本切片的平均目标速度，基础和附加运动共用。
+        internal static Vector3 TargetVelocity(Vector2 displacement, float seconds) =>
+            new Vector3(displacement.x, 0f, displacement.y) / seconds;
 
-        // 共享实走和推演的地面驱动，分别处理合成目标和需要跨步清理的动作余速。
+        // 推进切片的基础运动和曲线前移，并单独累计仅在物理步末提交的沿坡重力补偿。
         internal CharacterGroundDrive Advance(CharacterBehaviorFrameResult frame, CharacterInputSnapshot input, float dt,
+            Vector3 position, ref Vector3 velocity, in CharacterSlopeContacts steep, Vector3 ground, CollisionFlags contacts, bool supported,
+            bool stepped, in CharacterDriveParameters drive, ref Quaternion rotation, ref Vector3 gravityCompensation)
+        {
+            if (supported && !stepped && drive.UseGravity)
+                gravityCompensation -= Vector3.ProjectOnPlane(drive.Gravity, ground) * dt;
+
+            var offset = frame.AdditionalMotion.Displacement;
+            if (!additive.HasVelocity && offset.Equals(Vector2.zero))
+                return AdvanceBase(frame, input, dt, position, ref velocity, steep, ground, contacts, supported, stepped, drive, ref rotation);
+
+            Vector3 plane = supported && !stepped ? ground : Vector3.up;
+            Vector3 surviving = additive.Separate(ref velocity, plane);
+            var result = AdvanceBase(frame, input, dt, position, ref velocity, steep, ground, contacts, supported, stepped, drive, ref rotation);
+            if (frame.ActionMotion.UsesBurstVelocity && offset.Equals(Vector2.zero))
+                additive = default;
+            else
+                additive.Apply(offset, dt, frame.ForwardMotion.DrivesDisplacement, supported ? drive.GroundAcceleration : drive.Settings.airAcceleration,
+                    surviving, plane, steep, stepped, ref velocity);
+            return result;
+        }
+
+        // 推进普通移动、冲刺、地面转向和制动，仅处理这些来源自己的速度。
+        private CharacterGroundDrive AdvanceBase(CharacterBehaviorFrameResult frame, CharacterInputSnapshot input, float dt,
             Vector3 position, ref Vector3 velocity, in CharacterSlopeContacts steep, Vector3 ground, CollisionFlags contacts, bool supported,
             bool stepped, in CharacterDriveParameters drive, ref Quaternion rotation)
         {
             var settings = drive.Settings;
             var motion = frame.ActionMotion;
             bool burst = motion.UsesBurstVelocity;
-            Vector3 requested = Target(frame, dt);
+            Vector3 requested = TargetVelocity(frame.BaseDisplacement, dt);
             // 只沿动作的有效速度清理余速，保留普通运动和外部侧向冲量。
             if ((!burst || frame.ActionMotionStarted) && previousBurstVelocity.sqrMagnitude > 0f)
             {
@@ -200,16 +227,30 @@ namespace ThreeC.CharacterBehavior
                 velocity -= axis * Mathf.Clamp(excess, 0f, previousBurstVelocity.magnitude);
             }
 
-            var action = burst ? new Vector3(frame.ActionDisplacement.x, 0f, frame.ActionDisplacement.y) / dt : Vector3.zero;
+            var action = burst ? TargetVelocity(frame.BaseActionDisplacement, dt) : Vector3.zero;
             Vector3 constrained = stepped ? requested : steep.Limit(requested, ref action);
             Vector3 plane = supported && !stepped ? ground : Vector3.up;
             Vector3 projected = Vector3.ProjectOnPlane(constrained, plane);
             Vector3 target = projected.normalized * constrained.magnitude;
             Vector3 current = Vector3.ProjectOnPlane(velocity, plane);
+            if (ordinaryVelocity.sqrMagnitude > 0f)
+            {
+                // 物理求解、阻尼和坡面变化削去的速度不能在停步时再次扣除。
+                ordinaryVelocity = RemainingContribution(Vector3.ProjectOnPlane(ordinaryVelocity, plane),
+                    Vector3.ProjectOnPlane(lastPlanarVelocity, plane) - current);
+                if (supported && frame.StopsOrdinaryMovement)
+                {
+                    Vector3 direction = ordinaryVelocity.normalized;
+                    Vector3 removed = direction * Mathf.Clamp(Vector3.Dot(current, direction), 0f, ordinaryVelocity.magnitude);
+                    current -= removed;
+                    velocity -= removed;
+                    ordinaryVelocity = Vector3.zero;
+                }
+            }
             float change = supported ? drive.GroundAcceleration : settings.airAcceleration;
             if (supported && frame.ActionMotion.Braking > 0f) change = frame.ActionMotion.Braking;
-            bool braking = supported && input.Direction == Vector2.zero &&
-                frame.DisplacementProvider == CharacterBehaviorId.None && groundMoveGait.HasValue;
+            bool braking = supported && !frame.StopsOrdinaryMovement && input.Direction == Vector2.zero &&
+                frame.BaseProvider == CharacterBehaviorId.None && groundMoveGait.HasValue;
             if (supported && (frame.MoveApproved || frame.ActionMotion.RecoversMovement && target != Vector3.zero))
                 groundMoveGait = input.Gait;
             else if (braking)
@@ -230,7 +271,7 @@ namespace ThreeC.CharacterBehavior
                 supported && !stepped, braking, leadInDeceleration);
             CharacterGroundBrake brake = braking
                 ? new CharacterGroundBrake(change, leadInDeceleration, runBrakeLeadInRemaining) : default;
-            bool ordinary = supported && frame.MoveApproved && frame.DisplacementProvider == CharacterBehaviorId.Move &&
+            bool ordinary = supported && frame.MoveApproved && frame.BaseProvider == CharacterBehaviorId.Move &&
                 !motion.ControlsFacing;
             var steering = ordinary ? new CharacterGroundSteering(input, drive) : default;
             float angle = AdvanceFacing(rotation * Vector3.forward, frame, input, steering, drive.TurnSpeed, dt);
@@ -239,6 +280,7 @@ namespace ThreeC.CharacterBehavior
             if (brake.IsActive) next = brake.Apply(current, dt);
             else if (burst) next = target;
             else if (ordinary) next = steering.Velocity(current, target, dt);
+            else if (frame.StopsOrdinaryMovement && frame.BaseProvider == CharacterBehaviorId.None) next = current;
             else next = Vector3.MoveTowards(current, target, change * dt);
             runBrakeLeadInRemaining = brake.AfterStep(dt).LeadInSeconds;
             pendingBrakeVelocity = runBrakeLeadInRemaining > 0f ? next : Vector3.zero;
@@ -247,13 +289,58 @@ namespace ThreeC.CharacterBehavior
                 groundMoveGait = null;
                 ResetRunBrakeLeadIn();
             }
-            if (supported || frame.DisplacementProvider != CharacterBehaviorId.None)
+            if (supported || frame.BaseProvider != CharacterBehaviorId.None)
+            {
                 velocity += next - current;
-            if (supported && !stepped && drive.UseGravity) // 只抵消沿坡重力，保留贴地的法向重力。
-                velocity -= Vector3.ProjectOnPlane(drive.Gravity, plane) * dt;
+                Vector3 ordinaryTarget = Vector3.zero;
+                if (frame.MoveApproved)
+                {
+                    ordinaryTarget = target;
+                    if (frame.BaseActionDisplacement != Vector2.zero)
+                    {
+                        var delta = frame.BaseDisplacement - frame.BaseActionDisplacement;
+                        ordinaryTarget = Vector3.ProjectOnPlane(TargetVelocity(delta, dt), plane);
+                    }
+                }
+                RecordOrdinaryVelocity(current, next, ordinaryTarget, burst);
+            }
+            else lastPlanarVelocity = current;
             previousBurstVelocity = burst ? AppliedBurstVelocity(action, constrained, projected, target, plane) : Vector3.zero;
-            return supported && !stepped && (frame.MoveApproved || frame.ActionMotion.RecoversMovement || braking)
+            // 已停稳且没有动作接管时，静止也是可继续推算的地面状态。
+            bool stationary = !frame.StopsOrdinaryMovement && !motion.ControlsFacing && !additive.HasVelocity &&
+                frame.DisplacementProvider == CharacterBehaviorId.None && input.Direction == Vector2.zero &&
+                target.Equals(Vector3.zero) && next.Equals(Vector3.zero);
+            return supported && !stepped && (frame.MoveApproved || frame.ActionMotion.RecoversMovement || braking || stationary)
                 ? new CharacterGroundDrive(plane, target, change, current, brake, steering, yawRate) : default;
+        }
+
+        // 只给普通移动记入沿其目标新增的速度，并按实际损失削减上段留下的份额。
+        private void RecordOrdinaryVelocity(Vector3 current, Vector3 next, Vector3 target, bool burst)
+        {
+            lastPlanarVelocity = next;
+            if (burst)
+            {
+                ordinaryVelocity = Vector3.zero;
+                return;
+            }
+
+            Vector3 added = Vector3.zero;
+            if (target.sqrMagnitude > 0f)
+            {
+                Vector3 axis = target.normalized;
+                float along = Vector3.Dot(next, axis);
+                float gain = along - Mathf.Max(0f, Vector3.Dot(current, axis));
+                added = axis * Mathf.Clamp(gain, 0f, target.magnitude);
+            }
+            ordinaryVelocity = RemainingContribution(ordinaryVelocity, current - (next - added)) + added;
+        }
+
+        // 沿实际损速方向扣除同向贡献，保留碰撞或外力独立提供的分量。
+        internal static Vector3 RemainingContribution(Vector3 contribution, Vector3 lost)
+        {
+            float squared = lost.sqrMagnitude;
+            if (squared == 0f) return contribution;
+            return contribution - lost * Mathf.Clamp01(Vector3.Dot(contribution, lost) / squared);
         }
 
         // 使用合成目标的投影比例计算动作分量，扣除量以实际施加的同向速度为上限。
@@ -273,7 +360,7 @@ namespace ThreeC.CharacterBehavior
             Vector3 current, Vector3 target, float dt, bool grounded, bool braking, float leadInDeceleration)
         {
             var settings = drive.Settings;
-            bool running = frame.DisplacementProvider == CharacterBehaviorId.Move && frame.MoveApproved &&
+            bool running = frame.BaseProvider == CharacterBehaviorId.Move && frame.MoveApproved &&
                 input.Gait == CharacterMoveGait.Run;
             bool runBrakingActive = braking && groundMoveGait == CharacterMoveGait.Run;
             float maximum = Mathf.Min(CharacterMotorSettings.MaxLeadInSeconds, InputMath.NonNegative(settings.runBrakeLeadInSeconds, 0f));

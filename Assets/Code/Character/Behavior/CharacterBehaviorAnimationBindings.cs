@@ -24,12 +24,12 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 在每次真实裁决时直接处理开始、结束和接招，先结束旧实例再申请下一次。
-        internal void Observe(in CharacterBehaviorObservation frame, bool seed = false)
+        internal void Observe(in CharacterBehaviorObservation frame, bool seed, bool settled)
         {
             if (frame.FrameNumber == 0 || simulationVersion == frame.SimulationVersion && frame.FrameNumber <= lastFrame) return;
             simulationVersion = frame.SimulationVersion;
             lastFrame = frame.FrameNumber;
-            foreach (var binding in bindings) binding.Observe(frame, seed);
+            foreach (var binding in bindings) binding.Observe(frame, seed, settled);
         }
 
         // 从进入动作的真实终态决定是否提交持盾姿势。

@@ -57,8 +57,8 @@ namespace ThreeC.CharacterBehavior
             }
         }
 
-        // 汇总使用当前播放库的角色动作和持握许可曲线。
-        private static void AddGripNeeds(CharacterMotionDatabase db, List<Need> needs)
+        // 检查角色 IK 曲线的发布声明，并汇总需要逐状态核对的持握许可。
+        private static void AddGripNeeds(CharacterMotionDatabase db, HashSet<string> names, List<Need> needs, StringBuilder warnings)
         {
             foreach (var profile in Profiles(db))
             {
@@ -69,7 +69,10 @@ namespace ThreeC.CharacterBehavior
                 foreach (var bound in config.IkChannels ?? Array.Empty<CharacterBoundIkChannel>())
                 {
                     var channel = bound.Tuning;
-                    if (channel == null || string.IsNullOrWhiteSpace(channel.GripActionKey)) continue;
+                    if (channel == null) continue;
+                    if (db.Groups && !string.IsNullOrWhiteSpace(channel.WeightCurve) && !names.Contains(channel.WeightCurve))
+                        warnings.AppendLine($"{profile.name} · {channel.Limb}：请在 {db.Groups.name} 声明并烘焙 IK 曲线 {channel.WeightCurve}。");
+                    if (string.IsNullOrWhiteSpace(channel.GripActionKey)) continue;
                     var action = Array.Find(config.Actions ?? Array.Empty<CharacterAnimationActionSettings>(),
                         row => row != null && row.Key == channel.GripActionKey);
                     string key = profile.name + "/" + channel.GripActionKey;
@@ -97,15 +100,17 @@ namespace ThreeC.CharacterBehavior
             foreach (var entry in library?.Clips ?? Array.Empty<CharacterClipCurves>())
                 if (entry != null && entry.Clip) curves[entry.Clip] = entry;
 
-            var needs = new List<Need>();
-            AddGripNeeds(db, needs);
             var warnings = new StringBuilder();
+            var names = CharacterClipLibraryBaker.PlaybackCurveNames(db.Groups);
+            var needs = new List<Need>();
+            AddGripNeeds(db, names, needs, warnings);
             string error = db.ValidatePlayback();
             if (error != null) errors.Add(error);
             string trackSummary = CheckTracks(db, tracks, states, curves, errors, warnings);
 
             var imported = new Dictionary<AnimationClip, CharacterClipCurves>();
-            string contactSummary = CheckFootContacts(db.Groups, curves, imported, warnings);
+            string contactSummary = CheckFootContacts(db.Groups, imported, warnings);
+            CheckPublishedCurves(db.Groups, names, curves, imported, warnings);
             foreach (var need in needs)
             {
                 if (string.IsNullOrEmpty(need.State) || !states.TryGetValue(need.State, out var state) || !state.Clip)
@@ -121,7 +126,9 @@ namespace ThreeC.CharacterBehavior
                 if (HasCurve(first) || HasCurve(second)) continue;
                 bool importedCurve = ReadCurve(first, need.Curve, imported, true) != null ||
                     ReadCurve(second, need.Curve, imported, true) != null;
-                string why = importedCurve ? "曲线存在，需重新烘焙到播放库" : "源素材缺少曲线";
+                string why = "源素材缺少曲线";
+                if (importedCurve)
+                    why = names.Contains(need.Curve) ? "曲线存在，需重新烘焙到播放库" : "曲线存在，需声明并烘焙到播放库";
                 string inputs = second ? first.name + " + " + second.name : first.name;
                 warnings.AppendLine($"{need.Action} · {need.State} → {inputs}：{why} {need.Curve}");
             }
@@ -197,7 +204,7 @@ namespace ThreeC.CharacterBehavior
                     firstState ??= bound;
                     if (samplesValid) valid++;
                 }
-                if (samplesValid) CheckTrackQuality(track, firstState, curves, warnings);
+                if (samplesValid) CheckTrackQuality(track, firstState, curves, db.Groups && db.Groups.Schema ? db.Groups.Schema.PathChannels : null, warnings);
             }
             foreach (string path in expected.Keys)
                 if (!found.Contains(path)) warnings.AppendLine($"{path}：当前源变体尚未发布，请重新烘焙。");
@@ -206,18 +213,56 @@ namespace ThreeC.CharacterBehavior
 
         // 汇报可用轨道的采样质量，并检查在发布状态中实际参与混合的接触曲线。
         private static void CheckTrackQuality(CharacterMotionTrack track, CharacterClipState state,
-            Dictionary<AnimationClip, CharacterClipCurves> curves, StringBuilder warnings)
+            Dictionary<AnimationClip, CharacterClipCurves> curves, GroundPathChannel[] channels, StringBuilder warnings)
         {
             var feedback = new List<string>();
             CharacterMotionTrackAudit.AddQualityWarnings(track, feedback);
+            CharacterMotionTrackAudit.AddPathWarnings(track, channels, feedback);
             if (state != null && state.Blend.Second && curves.TryGetValue(state.Clip, out var first) &&
                 curves.TryGetValue(state.Blend.Second, out var second))
                 CharacterMotionTrackAudit.AddMixedContactWarnings(track, state.Blend, first, second, feedback);
             foreach (string message in feedback) warnings.AppendLine($"{track.States[0]}：{message}");
         }
 
-        // 按当前数据组逐脚核对双源覆盖，同时检查直接绑定的下身片段。
-        private static string CheckFootContacts(CharacterMotionGroups groups, Dictionary<AnimationClip, CharacterClipCurves> baked,
+        // 核对数据组声明的游戏曲线是否存在于源素材、是否按原样发布。
+        private static void CheckPublishedCurves(CharacterMotionGroups groups, HashSet<string> names,
+            Dictionary<AnimationClip, CharacterClipCurves> baked, Dictionary<AnimationClip, CharacterClipCurves> imported,
+            StringBuilder warnings)
+        {
+            if (!groups) return;
+            var checkedClips = new HashSet<AnimationClip>();
+            var missing = new HashSet<string>(names, StringComparer.Ordinal);
+            // 同一片段只核对一次，重复绑定不会重复报告发布差异。
+            void CheckClip(AnimationClip clip)
+            {
+                if (!clip || !checkedClips.Add(clip)) return;
+                foreach (string name in names)
+                {
+                    var source = ReadCurve(clip, name, imported, true);
+                    if (source != null) missing.Remove(name);
+                    var published = ReadCurve(clip, name, baked, false);
+                    if (!SameCurve(source, published))
+                        warnings.AppendLine($"{clip.name} · {name}：曲线与源素材不同，播放库待烘焙。");
+                }
+            }
+
+            foreach (var state in groups.Bindings ?? Array.Empty<CharacterClipState>()) CheckClip(state?.Clip);
+            foreach (var group in groups.Groups ?? Array.Empty<GroundAnimationGroup>())
+            {
+                CheckClip(group?.First);
+                CheckClip(group?.Second);
+            }
+            foreach (string name in missing) warnings.AppendLine(CharacterClipLibraryBaker.MissingCurveMessage(groups, name));
+            foreach (var clip in baked.Values)
+            {
+                if (!Array.Exists(clip.Curves ?? Array.Empty<CharacterClipCurve>(), curve => curve != null && !names.Contains(curve.Name))) continue;
+                warnings.AppendLine("播放库含未声明的曲线，请重新烘焙。");
+                break;
+            }
+        }
+
+        // 统计地面组和直接绑定下身片段的承重覆盖，报告源接触曲线缺失。
+        private static string CheckFootContacts(CharacterMotionGroups groups,
             Dictionary<AnimationClip, CharacterClipCurves> imported, StringBuilder warnings)
         {
             if (!groups) return string.Empty;
@@ -240,31 +285,28 @@ namespace ThreeC.CharacterBehavior
                     else singleAbsent++;
 
                     string coverage = second == null && first == null ? "双源均缺" : "双源仅一侧有曲线";
-                    CheckFootSource(group.Name, group.First, name, first, baked, warnings, group.Second ? coverage : "单源缺失");
-                    if (group.Second) CheckFootSource(group.Name, group.Second, name, second, baked, warnings, coverage);
+                    if (first == null) ReportMissingFootContact(group.Name, group.First, name, group.Second ? coverage : "单源缺失", warnings);
+                    if (group.Second && second == null) ReportMissingFootContact(group.Name, group.Second, name, coverage, warnings);
                 }
                 foreach (var state in groups.Bindings ?? Array.Empty<CharacterClipState>())
                 {
                     if (state == null || state.Layer != 0) continue;
                     var source = ReadCurve(state.Clip, name, imported, true);
                     if (source != null) single++;
-                    else singleAbsent++;
-                    CheckFootSource(state.Path, state.Clip, name, source, baked, warnings, "单源缺失");
+                    else
+                    {
+                        singleAbsent++;
+                        ReportMissingFootContact(state.Path, state.Clip, name, "单源缺失", warnings);
+                    }
                 }
                 summary.AppendLine().Append($"{name}：双源齐全 {complete}，仅一侧有曲线 {partial}，双源均缺 {absent}，单源齐全 {single}，单源缺失 {singleAbsent}");
             }
             return summary.ToString();
         }
 
-        // 对每个源片段分别报告素材缺失和播放库待烘焙。
-        private static void CheckFootSource(string label, AnimationClip clip, string name, CharacterClipCurve source,
-            Dictionary<AnimationClip, CharacterClipCurves> baked, StringBuilder warnings, string coverage)
-        {
-            var published = ReadCurve(clip, name, baked, false);
-            string input = $"{label} → {(clip ? clip.name : "未指定片段")} · {name}";
-            if (source == null) warnings.AppendLine($"{input}：源素材缺少曲线（{coverage}）");
-            if (!SameCurve(source, published)) warnings.AppendLine($"{input}：曲线与源素材不同，播放库待烘焙");
-        }
+        // 标明缺少接触曲线的承重配方、片段和覆盖情况。
+        private static void ReportMissingFootContact(string label, AnimationClip clip, string name, string coverage, StringBuilder warnings) =>
+            warnings.AppendLine($"{label} → {(clip ? clip.name : "未指定片段")} · {name}：源素材缺少曲线（{coverage}）");
 
         // 核对已发布曲线的时间基准、外推设置和关键帧。
         private static bool SameCurve(CharacterClipCurve source, CharacterClipCurve published)

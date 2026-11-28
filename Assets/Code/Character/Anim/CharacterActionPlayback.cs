@@ -33,7 +33,10 @@ namespace ThreeC.CharacterBehavior
     public sealed class CharacterActionPlayback
     {
         private static long lastPlaybackId;
-        internal CharacterPlaybackClock Clock;
+        internal CharacterActionControl Control;
+        internal CharacterPlaybackClock Clock => Control.Clock;
+        internal CharacterActionIngress CommandOwner;
+        internal bool Delivered; // 预约已进入组合器，软边界才可结算其先前受理的结束命令。
         internal readonly int ClipId;
         internal CharacterClipProgress? Cursor { get; private set; }
         internal CharacterPlaybackEndSource StopSource { get; private set; }
@@ -52,23 +55,21 @@ namespace ThreeC.CharacterBehavior
         private CharacterPlaybackEndSource pendingSource;
 
         // 为本次播放分配独立编号并保存已解析的素材身份和时钟。
-        internal CharacterActionPlayback(string key, long instanceId, CharacterPlaybackClock clock, int clipId)
+        internal CharacterActionPlayback(string key, long instanceId, CharacterPlaybackClock clock, int clipId, CharacterActionIngress owner)
         {
             Key = key;
             InstanceId = instanceId;
-            Clock = clock;
+            Control = new CharacterActionControl(clock);
+            CommandOwner = owner;
             ClipId = clipId;
             PlaybackId = System.Threading.Interlocked.Increment(ref lastPlaybackId);
         }
-
-        // 对这个逻辑实例安排权重淡出，调用不操作播放图。
-        internal void FadeOut(double at, float seconds) => Clock.FadeOut(at, seconds);
 
         // 记录合法采样的截止与唯一终止原因；相同时刻的显式打断优先于自然窗口退出。
         internal void Cancel(double at, CharacterActionPlaybackStatus status, CharacterPlaybackEndSource source)
         {
             if (at > Clock.StopAt || at == Clock.StopAt && StopSource != CharacterPlaybackEndSource.WindowExpired) return;
-            Clock.Cancel(at);
+            Control.Clock.Cancel(at);
             StopStatus = status;
             StopSource = source;
         }

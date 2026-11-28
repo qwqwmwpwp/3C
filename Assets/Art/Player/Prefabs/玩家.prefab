@@ -521,7 +521,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   animator: {fileID: 3159608684234527808}
-  animationConfig: {fileID: 11400000, guid: c84e754933a04188a3214a2d117105b9, type: 2}
+  configurationProvider: {fileID: 3027059712909069648}
   useWorkerThreads: 1
   walkSpeed: 2
   walkableSlope: 45

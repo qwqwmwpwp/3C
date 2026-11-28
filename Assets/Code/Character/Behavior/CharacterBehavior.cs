@@ -32,12 +32,9 @@ namespace ThreeC.CharacterBehavior
         /// <summary>在正时长步骤的完成处理后推进跨活动期的计时。</summary>
         public virtual void AfterStep(float seconds) { }
 
-        /// <summary>只读判断行为自身是否允许开始，互斥和打断由规则裁决。</summary>
-        public abstract bool Evaluate(CharacterBehaviorContext context);
-
-        /// <summary>一次性检查请求条件。旧 Evaluate 仍可由状态主动触发，显式请求未通过时使用兼容原因。</summary>
+        /// <summary>返回本行为的准入结果；需保留目标参数的行为可直接准备完整启动请求。</summary>
         protected virtual CharacterBehaviorRejectReason CheckRequest(CharacterBehaviorContext context) =>
-            Evaluate(context) ? CharacterBehaviorRejectReason.None : CharacterBehaviorRejectReason.LegacyEvaluation;
+            CharacterBehaviorRejectReason.StateCondition;
 
         // 用同一次检查及报价准备启动；失败原因由实际拒绝的检查直接给出。
         internal virtual CharacterBehaviorStart PrepareStart(CharacterBehaviorContext context, out CharacterBehaviorRejectReason reason)
@@ -47,7 +44,7 @@ namespace ThreeC.CharacterBehavior
             return new CharacterBehaviorStart(context, GetStaminaCost(context));
         }
 
-        // 将通用请求交给已有行为的公开启动入口。
+        // 将已批准请求交给行为启动回调。
         internal virtual void StartPrepared(CharacterBehaviorStart request) => Start(request.Context);
 
         // 检查已准备请求的报价，资源只在获准启动后消费。
@@ -79,7 +76,7 @@ namespace ThreeC.CharacterBehavior
         /// <summary>推进活动行为一个固定步长。只有位移提供者的世界 X/Z 输出会用于移动。</summary>
         public virtual Vector2 Update(CharacterBehaviorContext context) => Vector2.zero;
 
-        /// <summary>每个获准动作每步调用一次。旧位移行为默认独占本步，其他行为的运动输出由规则忽略。</summary>
+        /// <summary>每个获准动作每段执行一次，只有提供位移的行为参与运动合成。</summary>
         public virtual CharacterBehaviorMotion AdvanceStep(CharacterBehaviorContext context) =>
             new CharacterBehaviorMotion(Update(context));
 
@@ -161,36 +158,22 @@ namespace ThreeC.CharacterBehavior
         public float DeltaTime { get; }
         public CharacterMovementSettings Settings { get; }
         public float StaminaRemaining { get; }
-        public float DashCooldownRemaining { get; }
         /// <summary>预测与预演只计算独占状态，不能发送真实事件或修改场景对象。</summary>
         public bool IsPrediction { get; }
         public double SimulationTime { get; }
         public Vector2 GroundVelocity { get; }
-        public bool SeparateBoundaries { get; }
 
-        // 保存外部调用者提供的共享输入、体力与兼容冷却快照。
-        public CharacterBehaviorContext(CharacterInputSnapshot input, Vector2 facing, float deltaTime,
-            CharacterMovementSettings settings, float staminaRemaining, float dashCooldownRemaining)
+        // 捕获本次裁决的持续输入、资源、角色时钟与预测语境。
+        internal CharacterBehaviorContext(CharacterInputSnapshot input, Vector2 facing, float deltaTime,
+            CharacterMovementSettings settings, float staminaRemaining, double simulationTime,
+            Vector2 groundVelocity, bool isPrediction)
         {
             Input = input;
             Facing = facing;
             DeltaTime = InputMath.NonNegative(deltaTime, 0f);
             Settings = settings ?? new CharacterMovementSettings();
             StaminaRemaining = staminaRemaining;
-            DashCooldownRemaining = dashCooldownRemaining;
-            IsPrediction = false;
-            SeparateBoundaries = false;
-            SimulationTime = 0d;
-            GroundVelocity = default;
-        }
-
-        // 捕获该步的角色时钟、真实地速、端点规则及预测语境。
-        internal CharacterBehaviorContext(CharacterInputSnapshot input, Vector2 facing, float deltaTime,
-            CharacterMovementSettings settings, float stamina, float dashCooldown, double simulationTime, Vector2 groundVelocity, bool separateBoundaries = false, bool isPrediction = false)
-            : this(input, facing, deltaTime, settings, stamina, dashCooldown)
-        {
             IsPrediction = isPrediction;
-            SeparateBoundaries = separateBoundaries;
             SimulationTime = simulationTime;
             GroundVelocity = groundVelocity;
         }

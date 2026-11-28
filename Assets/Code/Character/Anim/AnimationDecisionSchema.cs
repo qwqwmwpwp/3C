@@ -114,7 +114,8 @@ namespace ThreeC.CharacterBehavior
         [DecisionSlot(AnimationDecisionStage.ReleaseTiming, DecisionType.Flag)] LastLocomotion,
         [DecisionSlot(AnimationDecisionStage.ReleaseTiming, DecisionType.Flag)] EarlyStance,
         [DecisionSlot(AnimationDecisionStage.CandidateSelection, DecisionType.Number)] SignedAngle,
-        [DecisionSlot(AnimationDecisionStage.CandidateSelection, DecisionType.Flag)] Returning
+        [DecisionSlot(AnimationDecisionStage.CandidateSelection, DecisionType.Flag)] Returning,
+        [DecisionSlot(AnimationDecisionStage.Stride, DecisionType.Flag)] ReleasingToLocomotion
     }
 
     // 命名每个阶段需要的数据输出，资源必须为每个输出提供兜底分支。

@@ -2,10 +2,17 @@ using UnityEngine;
 
 namespace ThreeC.CharacterBehavior
 {
+    // 向通用动画宿主提供此角色当前使用的表现资产。
+    public interface ICharacterAnimationConfigSource
+    {
+        CharacterAnimationConfig AnimationConfig { get; }
+    }
+
     /// <summary>提供角色模块组合、播放库与适用于整套播放的设置。</summary>
     [CreateAssetMenu(menuName = "3C/角色数据/04 动画表现", fileName = "04 动画表现")]
-    public sealed class CharacterAnimationConfig : ScriptableObject
+    public sealed class CharacterAnimationConfig : ScriptableObject, ICharacterAnimationConfigSource
     {
+        CharacterAnimationConfig ICharacterAnimationConfigSource.AnimationConfig => this;
         internal const float DefaultTeleportDistance = 2f;
         internal int Revision { get; private set; }
 

@@ -88,6 +88,12 @@ namespace ThreeC.CharacterBehavior
             return i >= 0 && sources[i].Requests.Withdraw(source, instance, provider);
         }
 
+        // 帧末向下一次求值交付本角色各通道刚接受的目标请求。
+        internal void SealRequests()
+        {
+            foreach (var source in sources) source?.Requests.Seal();
+        }
+
         // 相同部位仅使用首个完成装配的通道。
         private int IndexOf(CharacterIkLimb limb)
         {
@@ -96,37 +102,44 @@ namespace ThreeC.CharacterBehavior
             return -1;
         }
 
-        // 根据上次承重需求在图求值前推进模型高度。
-        internal void AdvanceHeight(bool grounded, float delta) => modelHeight?.Advance(states, grounded, delta);
+        // 先按当前可见片段更新各通道许可，再用仍参与贴地的承重腿推进模型高度。
+        internal void PrepareWeightsAndHeight(CharacterClipPlayback clips, bool grounded, float delta)
+        {
+            for (int i = 0; i < channels.Length; i++)
+            {
+                if (!skeleton.Bindings[i].Valid) continue;
+                var channel = weights[i];
+                channel.Clip = clips.Permission(channel.Limb, channels[i].Tuning.WeightCurve);
+                weights[i] = channel;
+                if (!channel.IsFoot || !channel.Clip.GroundBlocked) continue;
+                var state = states[i];
+                state.SuspendFootGround();
+                states[i] = state;
+            }
+            modelHeight?.Advance(states, grounded, delta);
+        }
 
         // 准备与本段骨姿一同使用的承重片段和剩余降模余量。
-        internal void PrepareGround(CharacterClipPlayback clips, in CharacterAnimationPlaybackPlan plan, ref CharacterIkCorrection correction)
+        internal void PrepareGround(CharacterClipPlayback clips, in CharacterAnimationPlaybackPlan plan, bool grounded,
+            ref CharacterIkCorrection correction)
         {
             correction.AppliedModelDrop = Drop;
             correction.RemainingModelDrop = modelHeight?.Remaining ?? 0f;
-            if (HasFeet) correction.FootPlant = CharacterFootPlantFrame.Read(clips, plan);
+            correction.ActorGrounded = (byte)(grounded ? 1 : 0);
+            if (HasFeet) CharacterFootPlantFrame.Read(clips, plan, out correction.LeftPlant, out correction.RightPlant);
         }
 
-        // 按每段的实际片段权重准备许可、场景候选与物理探测。
+        // 按当前动作允许的来源准备场景候选和物理探测。
         internal void PrepareInputs(in CharacterAnimationComposition selection, CharacterClipPlayback clips,
-            AnimationScriptPlayable playable, bool readsFeet, Vector2 contacts, float animationDelta, in CharacterFootWarp probeWarp)
+            AnimationScriptPlayable playable, float animationDelta, in CharacterFootWarp probeWarp)
         {
             EnsureCandidateCapacity(playable);
             int cursor = 0;
             for (int i = 0; i < sources.Length; i++)
             {
                 if (!skeleton.Bindings[i].Valid) continue;
-                var channelWeights = weights[i];
-                var tuning = channels[i].Tuning;
-                if (readsFeet && tuning.Limb == CharacterIkLimb.LeftFoot && tuning.WeightCurve == CharacterFootSampler.LeftCurve)
-                    channelWeights.ClipPermission = contacts.x;
-                else if (readsFeet && tuning.Limb == CharacterIkLimb.RightFoot && tuning.WeightCurve == CharacterFootSampler.RightCurve)
-                    channelWeights.ClipPermission = contacts.y;
-                else channelWeights.ClipPermission = clips.Permission(tuning.Limb, tuning.WeightCurve).Value;
-                weights[i] = channelWeights;
-                var state = states[i];
                 inputs[i] = sources[i].Sample(selection, sceneCandidates, ref cursor,
-                    state.Ground.ProbeMotion, animationDelta, probeWarp, clips);
+                    states[i].Ground.ProbeMotion, animationDelta, probeWarp, clips, !weights[i].Clip.GroundBlocked);
             }
         }
 

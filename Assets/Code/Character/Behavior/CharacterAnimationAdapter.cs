@@ -16,8 +16,12 @@ namespace ThreeC.CharacterBehavior
         private readonly ThreeCAnimationMotionSource motion = new ThreeCAnimationMotionSource();
         private int boundVersion = -1, stateVersion, simulationVersion;
         private long motionFrame, contextFrame;
+        private long groundObservation, groundVersion = -1;
         private CharacterBehaviorObservation reconnect;
         private bool externalOwnsAnimation;
+        private long publishedInput = -1, publishedGround;
+        private long publishedInvalidation;
+        private AnimationTrajectoryPublication lastForecast;
 #if UNITY_EDITOR
         internal CharacterActionTrace ActionTrace { get; } = new CharacterActionTrace();
 #endif
@@ -43,7 +47,7 @@ namespace ThreeC.CharacterBehavior
             driver.MotionBoundaryCommitted += ReceiveBoundary;
             driver.StateReset += ReceiveReset;
             host.PreparingPresentation += PublishInputs;
-            host.PlaybackSettled += ContinueGrantedActions;
+            host.CheckingContinuity += CheckContinuity;
         }
 
         // 在宿主先建立新图或重新启用时，只恢复已存在的许可，瞬时边沿不重发。
@@ -81,7 +85,8 @@ namespace ThreeC.CharacterBehavior
             SynchronizeClock();
             if (!driver.IsSimulating || frame.SimulationVersion != simulationVersion || frame.FrameNumber <= motionFrame) return;
             BindHost();
-            var step = motion.FromFrame(frame, actions ? actions.MotionOverrideKey : null,
+            bool hasWindow = CharacterForecastValidity.TryReadWindow(frame.DeltaTime, driver.ForecastSettings, driver.Overrides, out var window);
+            var step = motion.FromFrame(frame, hasWindow ? window.Horizon : 0f, actions ? actions.MotionOverrideKey : null,
                 bindings.PreservesEntryGait(frame));
             if (host.SubmitMotion(step, driver.LastSolvedTime, publishContext: false)) motionFrame = frame.FrameNumber;
         }
@@ -94,36 +99,93 @@ namespace ThreeC.CharacterBehavior
             if (!host.IsBound || !driver.IsSimulating) return;
             BindHost();
             ReceiveMotion(driver.LatestFrame);
+            PublishGroundIntent();
             var updates = driver.BehaviorUpdates;
-            for (int i = 0; i < updates.Count; i++) PublishObservation(updates[i], false);
+            for (int i = 0; i < updates.Count; i++)
+            {
+                // 同刻最后一次裁决确定接招归属，各实例的起止事件仍按原顺序交付。
+                bool settled = i + 1 == updates.Count || updates[i + 1].Time != updates[i].Time;
+                PublishObservation(updates[i], false, settled);
+            }
             PublishObservation(driver.LatestBehavior, true);
             bindings.Tick(driver.CommittedGuardApproval);
 #if UNITY_EDITOR
             if (ActionTrace.Enabled) ActionTrace.ReadPending();
 #endif
+            PublishForecast();
+        }
+
+        // 检查真实输入和预测当前可用性，在动画提交前即可撤回受动态接触或外部请求影响的旧轨迹。
+        private void PublishForecast()
+        {
+            if (!host.IsBound || !driver.IsSimulating) return;
             int state = stateVersion, simulation = simulationVersion;
             long inputVersion = host.InputVersion;
-            var published = driver.ReadAnimationForecast();
+            long groundRevision = host.GroundIntentRevision;
+            var ticket = host.CaptureTrajectoryTicket();
+            var published = driver.ReadAnimationForecast(out bool matchesIntent);
             // 预测失效可同步触发外控、重生或销毁；此时已由边界回调撤回旧预测。
             if (!this || !isActiveAndEnabled || !host || !host.IsBound || !driver ||
                 state != driver.StateVersion || simulation != driver.SimulationVersion || !driver.IsSimulating) return;
-            host.PublishTrajectory(motion.ReadForecast(published), inputVersion);
+            var forecast = matchesIntent ? motion.ReadForecast(published) : new AnimationTrajectoryPublication(published != null);
+            long invalidation = published?.InvalidationVersion ?? 0;
+            bool invalidated = publishedInput == inputVersion && invalidation != publishedInvalidation;
+            if (publishedInput == inputVersion && publishedGround == groundRevision && forecast.Enabled == lastForecast.Enabled &&
+                ReferenceEquals(forecast.Snapshot, lastForecast.Snapshot) && !invalidated) return;
+            if (!host.PublishTrajectory(forecast, ticket, invalidated)) return;
+            lastForecast = forecast;
+            publishedInvalidation = invalidation;
+            publishedInput = inputVersion;
+            publishedGround = groundRevision;
         }
 
-        // 进入片段在当前帧结束时，依真实回执把剩余帧时间交给获准的保持姿势。
-        private void ContinueGrantedActions()
+        // 即使本帧没有固定步，也在启动或提交旧批次之前同步暂停和生命周期边界。
+        private void CheckContinuity()
         {
-            if (driver && driver.IsSimulating) bindings?.Tick(driver.CommittedGuardApproval);
+            if (externalOwnsAnimation || !driver) return;
+            SynchronizeClock();
+            PublishGroundIntent();
+            PublishForecast();
+        }
+
+        // 只读取行为裁决，按生效顺序发布最新地面许可；同帧动作仍由帧末的有序队列交付。
+        private void PublishGroundIntent()
+        {
+            if (!host.IsBound || !driver.IsSimulating) return;
+            if (groundVersion != host.InputVersion)
+            {
+                groundVersion = host.InputVersion;
+                groundObservation = 0;
+            }
+            var updates = driver.BehaviorUpdates;
+            for (int i = 0; i < updates.Count; i++) ObserveGround(updates[i]);
+            ObserveGround(driver.LatestBehavior);
+            if (driver.IsInKnockback)
+                host.PublishGroundIntent(default, true, groundVersion, driver.CharacterTime);
+        }
+
+        // 自然松键保留地面制动资格，动作、外力和被拒的输入均不能启动地面候选。
+        private void ObserveGround(in CharacterBehaviorObservation observation)
+        {
+            if (observation.FrameNumber <= groundObservation || observation.SimulationVersion != simulationVersion) return;
+            var context = ThreeCAnimationMotionSource.FromBehavior(observation.Behavior, observation.Input,
+                actions ? actions.MotionOverrideKey : null);
+            bool blocked = driver.IsInKnockback || observation.Behavior.StopsOrdinaryMovement ||
+                context.MotionSource == AnimationMotionSource.Override || context.MotionSource == AnimationMotionSource.Other ||
+                (!context.CanStartMoving && (context.ActionActive || context.MoveDirection != Vector2.zero));
+            if (host.PublishGroundIntent(context, blocked, groundVersion, observation.Time) != 0)
+                groundObservation = observation.FrameNumber;
         }
 
         // 仅转交一次已批准的表现状态；补挂时已有的许可按中途接入处理。
-        private void PublishObservation(in CharacterBehaviorObservation observation, bool seed)
+        private void PublishObservation(in CharacterBehaviorObservation observation, bool seed, bool settled = true)
         {
             if (observation.SimulationVersion != simulationVersion || observation.FrameNumber <= contextFrame) return;
-            var context = ThreeCAnimationMotionSource.FromBehavior(observation.Behavior, actions ? actions.MotionOverrideKey : null);
+            var context = ThreeCAnimationMotionSource.FromBehavior(observation.Behavior, observation.Input,
+                actions ? actions.MotionOverrideKey : null);
             if (!host.PublishContext(context, host.InputVersion, observation.Time)) return;
             contextFrame = observation.FrameNumber;
-            bindings.Observe(observation, seed);
+            bindings.Observe(observation, seed, settled);
 #if UNITY_EDITOR
             if (ActionTrace.Enabled) ActionTrace.Record(stateVersion, observation);
 #endif
@@ -178,7 +240,7 @@ namespace ThreeC.CharacterBehavior
             if (host)
             {
                 host.PreparingPresentation -= PublishInputs;
-                host.PlaybackSettled -= ContinueGrantedActions;
+                host.CheckingContinuity -= CheckContinuity;
                 if (!externalOwnsAnimation)
                 {
                     host.NotifyMotionBoundary();

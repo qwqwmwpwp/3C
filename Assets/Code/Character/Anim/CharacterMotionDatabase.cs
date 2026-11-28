@@ -3,31 +3,28 @@ using UnityEngine;
 
 namespace ThreeC.CharacterBehavior
 {
-    // 控制地面匹配是否参与播放，保留原有序列化编号。
+    // 选择使用常规步态规则或对特征布局进行地面匹配。
     public enum CharacterMatchMode
     {
-        [InspectorName("原规则")] Rules = 0,
+        [InspectorName("常规步态")] Rules = 0,
         [InspectorName("应用匹配")] Apply = 2
     }
 
-    // 保存模型基准中的双脚和可选骨盆样本，旧库中的骨盆标记为零。
+    // 保存相对髋部的双脚位置、速度和片段接触样本。
     [Serializable]
     internal struct CharacterFootPose
     {
         public Vector3 Left, Right;
         public Vector3 LeftVelocity, RightVelocity;
         public Vector2 Contact;
-        public Vector3 Pelvis; // 相对 Animator 根，世界米按根朝向反旋。
-        public byte HasPelvis;
 
-        // 以相同坐标与时间比例插值双脚和可用的骨盆特征。
+        // 按采样时刻插值双脚的姿态与接触值。
         internal static CharacterFootPose Interpolate(in CharacterFootPose a, in CharacterFootPose b, float t) =>
             new CharacterFootPose {
                 Left = Vector3.Lerp(a.Left, b.Left, t), Right = Vector3.Lerp(a.Right, b.Right, t),
                 LeftVelocity = Vector3.Lerp(a.LeftVelocity, b.LeftVelocity, t),
                 RightVelocity = Vector3.Lerp(a.RightVelocity, b.RightVelocity, t),
-                Contact = Vector2.Lerp(a.Contact, b.Contact, t), Pelvis = Vector3.Lerp(a.Pelvis, b.Pelvis, t),
-                HasPelvis = (byte)(a.HasPelvis & b.HasPelvis)
+                Contact = Vector2.Lerp(a.Contact, b.Contact, t)
             };
 
         public void SetVelocity(in CharacterFootPose before, in CharacterFootPose after, float seconds)
@@ -141,7 +138,7 @@ namespace ThreeC.CharacterBehavior
     [CreateAssetMenu(menuName = "3C/地面动作数据库")]
     public sealed class CharacterMotionDatabase : ScriptableObject
     {
-        internal const int CurrentFormat = 1;
+        internal const int CurrentFormat = 2;
         [SerializeField, InspectorName("基础动画数据组")] internal CharacterMotionGroups Groups;
         [SerializeField] internal Avatar Avatar;
         [SerializeField, HideInInspector] internal CharacterClipLibrary Playback;

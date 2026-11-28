@@ -8,11 +8,13 @@ namespace ThreeC.CharacterBehavior
     internal sealed class GroundMatchQueryTrace
     {
         private readonly List<string> attempts = new List<string>();
+        private readonly HashSet<(string, int)> missingPath = new HashSet<(string, int)>();
         private readonly List<int> scanned = new List<int>();
         private IReadOnlyList<string> libraryNames;
         private string inputContext, inputDecision;
 
         internal bool IsInputTurn => inputContext != null;
+        internal string GroundIntentSummary { get; private set; }
         internal bool IsFallback { get; set; }
         internal string SearchedLibraries { get; private set; }
         internal string InputSummary => IsInputTurn ? $"{inputContext} · {inputDecision}" : null;
@@ -20,19 +22,18 @@ namespace ThreeC.CharacterBehavior
         internal bool ContinuingIsReference { get; set; }
         internal string ContinuingUnavailableReason { get; set; }
         internal string ComparisonNote { get; set; }
-        internal GroundMatchScoring ContinuingScoring { get; set; }
-        internal GroundMatchScoring ChosenScoring { get; set; }
 
         // 清空本次试算，以最终重选的结果替换同批次旧诊断。
         internal void Reset()
         {
             attempts.Clear();
             scanned.Clear();
+            missingPath.Clear();
             libraryNames = null;
             inputContext = inputDecision = SearchedLibraries = null;
+            GroundIntentSummary = null;
             IsFallback = ContinuingIsReference = false;
             ContinuingUnavailableReason = ComparisonNote = null;
-            ChosenScoring = ContinuingScoring = GroundMatchScoring.None;
         }
 
         // 复制已提交的诊断，已格式化的尝试在窗口和历史中可直接复用。
@@ -41,18 +42,29 @@ namespace ThreeC.CharacterBehavior
             Reset();
             attempts.AddRange(source.attempts);
             inputContext = source.inputContext;
+            GroundIntentSummary = source.GroundIntentSummary;
             inputDecision = source.inputDecision;
             SearchedLibraries = source.SearchedLibraries;
             IsFallback = source.IsFallback;
             ContinuingIsReference = source.ContinuingIsReference;
             ContinuingUnavailableReason = source.ContinuingUnavailableReason;
             ComparisonNote = source.ComparisonNote;
-            ContinuingScoring = source.ContinuingScoring;
-            ChosenScoring = source.ChosenScoring;
         }
 
         // 绑定主线程已冻结的库名，以便在后台记录实际扫描的库。
         internal void SetLibraries(IReadOnlyList<string> names) => libraryNames = names;
+
+        // 在提交线程记录当前查询所用的裁决、预测和实际呈现帧，封存后可直接查看原始时序。
+        internal void RecordGroundIntent(in CharacterPresentationInput input, int renderFrame)
+        {
+            var grant = input.GroundIntent;
+            var path = input.Motion.Path;
+            string forecast = path.Snapshot != null ? $"预测 v{path.Snapshot.Version}" :
+                path.FutureInvalid ? "已撤回旧未来" : path.HasPublication ? "等待可信预测" : "固定步投影";
+            string intent = grant.Revision == 0 ? "无独立裁决" :
+                $"意图 r{grant.Revision} · 裁决帧 {grant.RenderFrame} · 生效 {grant.Time:F3}s · {grant.Control} · {grant.Direction} · {grant.Gait}";
+            GroundIntentSummary = $"{intent} · 提交帧 {renderFrame} · {(input.LateSelection ? "提交前重选" : "源帧规划")} · {forecast}";
+        }
 
         // 保存急转边沿的步号、入场条件和本次选姿上下文中的活动状态。
         internal void BeginInput(GroundInputTurn input, long handledInputStep, GroundTrackSide support, AnimationStateSet states)
@@ -60,7 +72,8 @@ namespace ThreeC.CharacterBehavior
             if (input == null || input.Step == 0 || input.Step == handledInputStep) return;
             var query = input.Query;
             string side = support == GroundTrackSide.Left ? "左脚" : support == GroundTrackSide.Right ? "右脚" : "未判定单侧";
-            inputContext = $"固定步 {input.Step} · 转角 {query.Angle:+0.0;-0.0;0.0}° · 入场 {query.EntrySpeed:F2} m/s · " +
+            string source = input.Step < 0 ? $"意图修订 {-input.Step}" : $"固定步 {input.Step}";
+            inputContext = $"{source} · 转角 {query.Angle:+0.0;-0.0;0.0}° · 入场 {query.EntrySpeed:F2} m/s · " +
                 $"步态 {query.Target} · 承重 {side} · 活动状态 {states}";
         }
 
@@ -120,15 +133,22 @@ namespace ThreeC.CharacterBehavior
                 RejectSource(selection, selection.Scope.Indices[i], "按序未尝试 · 前序库已有获胜入点");
         }
 
+        // 每个库的每个越界分量只记录一次，避免逐候选重复诊断。
+        internal void RecordMissingPath(string library, int channel, float offset)
+        {
+            if (missingPath.Add((library, channel)))
+                attempts.Add($"{library} · 候选片段未覆盖轨迹 #{channel} @ {offset:F3}s，已排除相应入点");
+        }
+
         // 固定一次扫描的候选、评分配置和计数，重试时使用独立排名。
         internal void RecordScan(CharacterMatchDebugFrame debug, in GroundRuleSelection selection,
-            in CharacterMatchResult best, CharacterMotionTrack winner, bool historyRetry)
+            in CharacterMatchResult best, CharacterMotionTrack winner, bool historyRetry, string path)
         {
             IsFallback |= debug.HistoryFallback;
             string history = historyRetry ? "移除前史后重试" : debug.HistoryFallback ? "沿用不含前史的评分范围" : "保留前史";
-            string scoring = debug.Scoring == GroundMatchScoring.Schema ? "特征布局评分" : "兼容脚姿评分";
             var description = new StringBuilder().Append(ScopeLabel(selection)).Append(" · ").Append(history)
-                .Append(" · ").Append(scoring).Append(" · ").Append(winner == null ? "无获胜入点" : $"获胜 {winner.LibraryLabel} · {best.Binding.StateName} · {best.Time:F3}s");
+                .Append(" · ").Append(winner == null ? "无获胜入点" : $"获胜 {winner.LibraryLabel} · {best.Binding.StateName} · {best.Time:F3}s");
+            description.AppendLine().Append("轨迹采样 · ").Append(path);
             foreach (int index in selection.Scope.Indices)
             {
                 if (!selection.InSearchedLibrary(index) || !selection.Scope.AllowsLibrary(index, selection.Relaxed)) continue;

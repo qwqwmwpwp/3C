@@ -43,12 +43,20 @@ namespace ThreeC.CharacterBehavior
         private readonly CharacterPlaybackFrameBudget budget = new CharacterPlaybackFrameBudget();
         internal CharacterPlaybackFrameStep Remaining => budget.Remaining;
 
-        // 在主线程把本帧普通及非缩放 Animator 时间各登记一次。
-        internal CharacterPlaybackFrameStep CaptureFrame(double now, float dt)
+        // 在输入帧封存实际的 Animator 步长，刚解除暂停时使用即将恢复的速度。
+        internal float ReadGraphDelta(float dt)
         {
-            budget.Capture(Time.frameCount, now, dt, clips.LayerBlendDelta(dt));
-            return budget.Remaining;
+            if (!animator || !animator.isActiveAndEnabled) return 0f;
+            float step = animator.updateMode == AnimatorUpdateMode.UnscaledTime ? Time.unscaledDeltaTime : dt;
+            return Mathf.Max(0f, step * (paused ? speedBeforePause : animator.speed));
         }
+
+        // 用本次封存的步长试算规划用的混合权重，不推进播放预算。
+        internal CharacterPlaybackFrameStep PreviewFrame(int sourceFrame, in CharacterPlaybackFrameStep source) =>
+            budget.Preview(sourceFrame, source);
+
+        // 接受最终提交的源帧后，才向尾段与常规播放提供本次真实预算。
+        internal void RegisterFrame(int sourceFrame, in CharacterPlaybackFrameStep source) => budget.Register(sourceFrame, source);
 
         private readonly CharacterLayerObservation[] seen = new CharacterLayerObservation[4];
         private readonly float[] visibleWeights = new float[4];

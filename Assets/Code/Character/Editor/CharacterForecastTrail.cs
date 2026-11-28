@@ -62,6 +62,7 @@ namespace ThreeC.CharacterBehavior
             }
         }
 
+        // 接收新轨迹并保存下一次行为转换需要的对照样本。
         private void Published(double now)
         {
             double t = source.StartTime;
@@ -76,8 +77,8 @@ namespace ThreeC.CharacterBehavior
             else
             {
                 // 新预测可能先于下一次动作边界发布。只暂存会改变行为的旧预测，不在发布时显示打断。
-                if (beforeChange.Available && !FirstBehaviorChange(beforeChange, source, t, out _)) beforeChange.Clear();
-                if (!beforeChange.Available && FirstBehaviorChange(previous, source, t, out _))
+                if (beforeChange.Available && !HasBehaviorChange(beforeChange, source, t)) beforeChange.Clear();
+                if (!beforeChange.Available && HasBehaviorChange(previous, source, t))
                     beforeChange.CopyPublishedFrom(previous);
             }
             previous.CopyPublishedFrom(source);
@@ -123,15 +124,14 @@ namespace ThreeC.CharacterBehavior
             a.MoveApproved == b.MoveApproved && a.AttackStateId == b.AttackStateId && a.AttackInstance == b.AttackInstance &&
             a.ExternallyControlled == b.ExternallyControlled;
 
-        private static bool FirstBehaviorChange(CharacterMovementForecast old, CharacterMovementForecast next,
-            double now, out double time)
+        // 判断两条轨迹的重叠时段内是否存在行为差异。
+        private static bool HasBehaviorChange(CharacterMovementForecast old, CharacterMovementForecast next, double now)
         {
-            time = now;
             if (old == null || next == null || !old.Available || !next.Available) return false;
             double start = Math.Max(now, Math.Max(old.StartTime, next.StartTime));
             double end = Math.Min(End(old, now), End(next, now));
             double step = Math.Min(old.SampleInterval, next.SampleInterval);
-            for (time = start; time <= end; time = Math.Min(end, time + step))
+            for (double time = start; time <= end; time = Math.Min(end, time + step))
             {
                 if (old.TrySample(time, 0f, out var a) && next.TrySample(time, 0f, out var b) && !SameBehavior(a, b))
                     return true;
@@ -142,11 +142,6 @@ namespace ThreeC.CharacterBehavior
 
         internal static double End(CharacterMovementForecast path, double now) =>
             Math.Min(now + path.Horizon, path.StartTime + path.ValidSeconds);
-
-        internal void CompareRehearsal(CharacterMovementForecast old, CharacterMovementForecast next, double now, double clock)
-        {
-            if (FirstBehaviorChange(old, next, now, out double t) && Mark(old, t, clock)) FindTail(next);
-        }
 
         private bool Mark(CharacterMovementForecast old, double time, double clock)
         {
@@ -198,24 +193,19 @@ namespace ThreeC.CharacterBehavior
             return false;
         }
 
-        internal void Reveal(double clock)
-        {
-            if (discarded.Available) expires = clock + Lifetime;
-        }
-
-        internal void Draw(CharacterMovementForecast path, double now, double end, double displayClock,
-            double displayLimit, Vector3? currentPosition)
+        // 从角色当前位置绘制预测，并按角色时钟淡出最近一次打断的尾段。
+        internal void Draw(CharacterMovementForecast path, double now, double end, Vector3 currentPosition)
         {
             using (new Handles.DrawingScope(Normal))
             {
-                if (displayClock < expires && discarded.Available && from <= displayLimit)
+                if (now < expires && discarded.Available)
                 {
                     Color color = Interrupted;
-                    color.a = Mathf.Clamp01((float)((expires - displayClock) / Lifetime));
+                    color.a = Mathf.Clamp01((float)((expires - now) / Lifetime));
                     Handles.color = color;
                     if (marker) Handles.DrawWireDisc(markerPosition, Vector3.up,
                         Mathf.Clamp(HandleUtility.GetHandleSize(markerPosition) * 0.055f, 0.045f, 0.15f));
-                    else DrawLine(discarded, from, Math.Min(until, displayLimit), true, null);
+                    else DrawLine(discarded, from, until, true, null);
                 }
                 Handles.color = Normal;
                 if (path != null && path.Available) DrawLine(path, now, end, false, currentPosition);
@@ -253,7 +243,8 @@ namespace ThreeC.CharacterBehavior
             phase = Mathf.Repeat(phase + length, period);
         }
 
-        internal void Reset()
+        // 清空预测快照和打断显示状态。
+        private void Reset()
         {
             previous.Clear();
             discarded.Clear();

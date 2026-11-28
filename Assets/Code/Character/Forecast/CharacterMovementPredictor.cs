@@ -13,7 +13,7 @@ namespace ThreeC.CharacterBehavior
         private readonly CharacterForecastGeometry geometry;
         private readonly CharacterSimulationContinuity continuity;
         private readonly Func<CharacterBehaviorFlow> createFrameCopy;
-        private readonly Func<bool, Func<CharacterBehaviorFlow>> captureTaskFactory;
+        private readonly Func<Func<CharacterBehaviorFlow>> captureTaskFactory;
         private CharacterBehaviorFlow latestBehavior;
         private CharacterForecastFrame latest, publishedFrame;
         private CharacterForecastWork active, retired;
@@ -25,14 +25,9 @@ namespace ThreeC.CharacterBehavior
         private float forcedBraking;
         internal bool HasFrameAssumptions => Output.Available || active != null && !obsolete;
 
-        // 预演与独立调用者可让每个行为副本沿用原有工厂。
-        internal CharacterMovementPredictor(Func<CharacterBehaviorFlow> createFrameCopy, CharacterForecastGeometry geometry,
-            Func<CharacterBehaviorFlow> createCopy, CharacterSimulationContinuity continuity = null)
-            : this(createFrameCopy, geometry, _ => createCopy, continuity) { }
-
         // 分别绑定帧末副本和本次任务的数据捕获策略，工厂只在主线程执行。
         internal CharacterMovementPredictor(Func<CharacterBehaviorFlow> createFrameCopy, CharacterForecastGeometry geometry,
-            Func<bool, Func<CharacterBehaviorFlow>> captureTaskFactory, CharacterSimulationContinuity continuity)
+            Func<Func<CharacterBehaviorFlow>> captureTaskFactory, CharacterSimulationContinuity continuity)
         {
             this.createFrameCopy = createFrameCopy;
             this.geometry = geometry;
@@ -69,8 +64,8 @@ namespace ThreeC.CharacterBehavior
                 ? CharacterForecastRevision.Takeover : CharacterForecastRevision.Reset;
         }
 
-        // 记录本帧刷新原因。方向、按下、物理反馈均在帧末通过同一入口启动计算。
-        internal void RequestRefresh(ForecastRefreshReason reason, bool clearPublished = true)
+        // 标记在途任务失效，并按调用方要求立即撤回已发布的轨迹。
+        internal void RequestRefresh(ForecastRefreshReason reason, bool clearPublished)
         {
             revision++;
             dirty = reason;
@@ -102,6 +97,13 @@ namespace ThreeC.CharacterBehavior
         // 保留预测启用语义，空的已撤回结果由动画查询按各自样本回退。
         internal CharacterMovementForecast PublishedForAnimation(CharacterForecastSettings settings) =>
             settings.Enabled && settings.DriveAnimation ? Output : null;
+
+        // 核实实际发布任务冻结的输入，预测刷新容差不能让旧方向或步态进入新的选姿修订。
+        internal bool MatchesAnimationInput(in CharacterInputSnapshot input, in CharacterBehaviorFrameResult behavior, double time) =>
+            publishedFrame.Held.Direction.Equals(input.Direction) && publishedFrame.Held.Gait == input.Gait &&
+            publishedFrame.Held.GuardHeld == input.GuardHeld && Output.TrySample(time, 0f, out var current) &&
+            !current.ExternallyControlled && current.MoveApproved == behavior.MoveApproved &&
+            current.Behaviors == behavior.ActiveBehaviors && current.AttackInstance == behavior.Attack.InstanceId;
 
         // 动画采集前检查输入、动作与连续运动参数，撤回已失效的假设。
         internal void CheckFrameAssumptions(double time, in CharacterBehaviorFrameResult behavior, in CharacterInputSnapshot held,
@@ -158,7 +160,7 @@ namespace ThreeC.CharacterBehavior
             !Output.EnvironmentLimited && current.Time + current.Window.Horizon > Output.StartTime + Output.ValidSeconds;
 
         // 接受主线程已完整冻结的帧，为它分配版本并保留可独立推进的行为副本。
-        internal void SubmitFrame(in CharacterForecastFrame frame, CharacterBehaviorFlow live, bool threaded)
+        private void SubmitFrame(in CharacterForecastFrame frame, CharacterBehaviorFlow live, bool threaded)
         {
             if (suppressed) return;
             if (frame.Window.Steps == 0)
@@ -265,7 +267,7 @@ namespace ThreeC.CharacterBehavior
                 // 工厂、状态复制和定义重绑均可调用扩展；它们须在角色生命周期稳定时成组完成。
                 using (continuity?.Protect() ?? default)
                 {
-                    var createCopy = captureTaskFactory(behavior.SupportsSharedForecastAttack);
+                    var createCopy = captureTaskFactory();
                     if (!CanStart(source.Version, startRevision)) return;
                     seed = createCopy();
                     if (!CanStart(source.Version, startRevision)) return;

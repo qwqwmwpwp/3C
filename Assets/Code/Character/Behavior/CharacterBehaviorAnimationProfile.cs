@@ -7,8 +7,11 @@ namespace ThreeC.CharacterBehavior
     [CreateAssetMenu(menuName = "3C/角色/行为动画映射", fileName = "行为动画映射")]
     public sealed class CharacterBehaviorAnimationProfile : ScriptableObject
     {
+        internal const float DefaultMoveBlendSeconds = 0.12f;
         [SerializeField, InspectorName("突进的运动覆盖键")] private string motionOverrideKey;
+        [SerializeField, Min(0f), InspectorName("攻击收招转移动时长（秒）")] private float attackMoveBlendSeconds = DefaultMoveBlendSeconds;
         [SerializeField, InspectorName("行为表现")] private CharacterBehaviorAnimationMapping[] mappings;
+        internal float AttackMoveBlendSeconds => InputMath.NonNegative(attackMoveBlendSeconds, DefaultMoveBlendSeconds);
         public string MotionOverrideKey => motionOverrideKey;
         internal CharacterBehaviorAnimationMapping[] Mappings => mappings ?? Array.Empty<CharacterBehaviorAnimationMapping>();
 

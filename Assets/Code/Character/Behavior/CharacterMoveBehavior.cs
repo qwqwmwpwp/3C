@@ -5,12 +5,6 @@ namespace ThreeC.CharacterBehavior
     /// <summary>默认执行的基础平面移动行为，统一处理待机与普通位移。</summary>
     public sealed class CharacterMoveBehavior : CharacterBehavior
     {
-        /// <summary>判断普通移动请求是否满足方向和速度条件。</summary>
-        public override bool Evaluate(CharacterBehaviorContext context)
-        {
-            return GetRequestedSpeed(context) > 0f;
-        }
-
         /// <summary>返回世界 X/Z 平面位移，单位为 Unity 单位，保留输入方向的幅度。</summary>
         public override Vector2 Update(CharacterBehaviorContext context) => Update(context, context.DeltaTime);
 

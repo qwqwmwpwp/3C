@@ -42,7 +42,7 @@ namespace ThreeC.CharacterBehavior
                 }
                 var sample = motion.Sample(behavior, frame.Held.Gait, end, end < frame.ControlReturnsAt);
                 output.Append(sample);
-                if (simulation.AllowsStationaryForecast && end >= frame.ControlReturnsAt && motion.AtRest(frame.Held, behavior))
+                if (!sample.ExternallyControlled && simulation.AllowsStationaryForecast && motion.AtRest(frame.Held, behavior))
                 {
                     for (int j = i + 1; j < window.Steps; j++) output.Append(sample);
                     break;
@@ -93,6 +93,7 @@ namespace ThreeC.CharacterBehavior
         private struct Motion
         {
             private CharacterMotorStep motor;
+            private bool containsExternalMotion;
             private Vector3 position, velocity, ground;
             private Quaternion rotation;
             private CollisionFlags contacts;
@@ -111,6 +112,7 @@ namespace ThreeC.CharacterBehavior
             internal Motion(in CharacterForecastOrigin origin)
             {
                 motor = origin.Motor;
+                containsExternalMotion = origin.Pose.ExternallyControlled;
                 position = origin.Pose.Position;
                 velocity = origin.Pose.Velocity;
                 rotation = origin.Pose.Rotation;
@@ -119,11 +121,12 @@ namespace ThreeC.CharacterBehavior
                 contacts = origin.Pose.Contacts;
             }
 
-            // 消费可执行片段的起步，再将整步平均速度交给重力、阻尼与碰撞求解。
+            // 执行获准的运动切片，再将步末补偿后的平均速度交给重力、阻尼与碰撞求解。
             internal bool Solve(IReadOnlyList<CharacterMotionSlice> slices, ICharacterForecastGround geometry,
                 in CharacterForecastFrame frame, ref MotionStartToken startCursor)
             {
                 if (slices.Count == 0) return true;
+                containsExternalMotion = false;
                 Vector2 requested = default;
                 for (int i = 0; i < slices.Count; i++)
                     if (slices[i].Start >= frame.ControlReturnsAt) requested += slices[i].Behavior.Displacement;
@@ -134,12 +137,14 @@ namespace ThreeC.CharacterBehavior
                     geometry.TryStep(ref position, rotation, new Vector3(requested.x, 0f, requested.y), out uncertain);
                 if (uncertain) return false;
                 Vector3 integrated = default;
+                Vector3 gravityCompensation = default;
                 for (int i = 0; i < slices.Count; i++)
                 {
                     var slice = slices[i];
                     float dt = (float)(slice.End - slice.Start);
                     if (slice.Start < frame.ControlReturnsAt)
                     {
+                        containsExternalMotion = true;
                         CharacterMotorStep.AdvanceKnockback(ref velocity, ground, frame.ForcedBraking, dt);
                         motor = default;
                     }
@@ -149,14 +154,12 @@ namespace ThreeC.CharacterBehavior
                         slice = slice.ResolveStart(ref startCursor);
                         bool supported = CharacterMotorStep.IsGroundSupported(velocity, ground);
                         motor.Advance(slice.Behavior, slice.Input, dt, position + integrated, ref velocity, steep,
-                            ground, contacts, supported, stepped, frame.Drive, ref rotation);
+                            ground, contacts, supported, stepped, frame.Drive, ref rotation, ref gravityCompensation);
                     }
                     integrated += velocity * dt;
                 }
                 float seconds = (float)(slices[slices.Count - 1].End - slices[0].Start);
-                Vector3 mean = integrated / seconds;
-                motor.RecordSubmittedVelocity(mean, velocity, slices.Count > 1);
-                velocity = mean;
+                velocity = motor.CompleteStep(integrated, velocity, gravityCompensation, seconds, slices.Count > 1);
                 if (frame.Drive.UseGravity) velocity += frame.Drive.Gravity * seconds;
                 velocity *= Mathf.Max(0f, 1f - frame.Drive.Drag * seconds);
                 return geometry.Move(ref position, rotation, ref velocity, seconds, out contacts, out ground, out steep);
@@ -168,9 +171,9 @@ namespace ThreeC.CharacterBehavior
                 contacts == CollisionFlags.Below && ground.y > 0.9999f &&
                 ((behavior.ActiveBehaviors | behavior.ExecutedBehaviors) & ~(CharacterBehaviorId.Move | CharacterBehaviorId.Guard)) == 0;
 
-            // 把同一时刻的运动与行为结果写成采样点。
+            // 将当前行为和整步运动分别归属；交还落在步内时，整步积分仍含外力。
             internal CharacterForecastSample Sample(in CharacterBehaviorFrameResult behavior, CharacterMoveGait gait, double time, bool forced) =>
-                new CharacterForecastSample(position, velocity, rotation, forced ? default : behavior, contacts, gait, time, forced);
+                new CharacterForecastSample(position, velocity, rotation, forced ? default : behavior, contacts, gait, time, forced || containsExternalMotion);
         }
     }
 }

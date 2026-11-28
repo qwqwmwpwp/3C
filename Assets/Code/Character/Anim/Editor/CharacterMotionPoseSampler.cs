@@ -61,13 +61,64 @@ namespace ThreeC.CharacterBehavior
         public void Dispose() => EditorSceneManager.ClosePreviewScene(scene);
     }
 
-    // 通过运行时片段节点采集一条轨道，并按需记录仅用于预览的根和骨骼。
-    internal static class CharacterMotionPoseSampler
+    // 在隔离模型上采样导入后的根运动和地面姿势。
+    public static class CharacterMotionPoseSampler
     {
+        // 以首帧前向逐帧采集单个攻击片段，生成包含前冲、超调和回收的累计位移曲线。
+        public static AnimationCurve BakeForwardCurve(Avatar avatar, AnimationClip clip, out float distance)
+        {
+            using var stage = new CharacterMotionSamplingStage(avatar);
+            var animator = stage.Animator;
+            animator.applyRootMotion = true;
+            animator.Rebind();
+            var root = animator.transform;
+            root.SetPositionAndRotation(Vector3.zero, Quaternion.identity);
+            var graph = PlayableGraph.Create("攻击前移采样");
+            try
+            {
+                graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+                var motion = new CharacterMotionPlayable(graph, clip, default);
+                var output = AnimationPlayableOutput.Create(graph, "根运动", animator);
+                output.SetSourcePlayable(motion.Root);
+                graph.Play();
+                motion.Seek(0d);
+                graph.Evaluate(0f);
+                var origin = root.position;
+                var forward = Vector3.ProjectOnPlane(root.forward, Vector3.up).normalized;
+                int intervals = Mathf.Max(1, Mathf.RoundToInt(clip.length * clip.frameRate));
+                var samples = new float[intervals + 1];
+                float previous = 0f;
+                for (int i = 1; i <= intervals; i++)
+                {
+                    float time = (float)((double)i / intervals * clip.length);
+                    float delta = time - previous;
+                    motion.Advance(1d, delta);
+                    graph.Evaluate(delta);
+                    samples[i] = Vector3.Dot(root.position - origin, forward);
+                    if (float.IsNaN(samples[i]) || float.IsInfinity(samples[i]))
+                        throw new InvalidOperationException($"{clip.name} 在第 {i} 帧的根位移无效。");
+                    previous = time;
+                }
+                distance = samples[intervals];
+                if (distance <= 0.0001f)
+                    throw new InvalidOperationException($"{clip.name} 无可归一化的净前移，请检查根运动导入和角色前向。");
+
+                var keys = new Keyframe[samples.Length];
+                for (int i = 0; i <= intervals; i++)
+                {
+                    int left = Mathf.Max(i - 1, 0), right = Mathf.Min(i + 1, intervals);
+                    float tangent = (samples[right] - samples[left]) / distance * intervals / (right - left);
+                    keys[i] = new Keyframe((float)i / intervals, samples[i] / distance, tangent, tangent);
+                }
+                return new AnimationCurve(keys);
+            }
+            finally { graph.Destroy(); }
+        }
+
         // 采集均匀样点，当轨道确实使用根运动时连续推进图以累积根位移。
         internal static CharacterMotionPoseFrame[] Sample(Animator animator, CharacterMotionTrack track,
             CharacterMotionBlend blend, CharacterClipCurves first, CharacterClipCurves second,
-            ICollection<string> warnings, bool capturePreview = false, GroundFeatureLayout layout = null)
+            ICollection<string> warnings, GroundFeatureLayout layout, bool capturePreview = false)
         {
             var clip = track.Clip;
             bool extractRoot = track.PathSource == GroundPathSource.RootMotion;
@@ -92,7 +143,7 @@ namespace ThreeC.CharacterBehavior
                 int intervals = Mathf.Max(2, Mathf.RoundToInt(sampleCount));
                 float step = motion.Length / intervals;
                 var poses = new CharacterFootPose[intervals + 1];
-                var features = layout?.Active == true ? new GroundFeatureBaker(layout, track, animator, poses.Length) : null;
+                var features = new GroundFeatureBaker(layout, track, animator, poses.Length);
                 var roots = extractRoot ? new GroundPathKey[poses.Length] : null;
                 var preview = capturePreview ? new CharacterMotionPoseFrame[poses.Length] : null;
                 var output = AnimationPlayableOutput.Create(graph, "姿态", animator);
@@ -130,8 +181,8 @@ namespace ThreeC.CharacterBehavior
                     }
 
                     var inverse = Quaternion.Inverse(root.rotation);
-                    features?.Sample(i);
-                    poses[i] = ReadPose(motion, seconds, inverse, root, hips, left, right);
+                    features.Sample(i);
+                    poses[i] = ReadPose(motion, seconds, inverse, hips, left, right);
                     if (preview != null)
                     {
                         Vector3 localHips = inverse * (hips.position - root.position);
@@ -150,10 +201,10 @@ namespace ThreeC.CharacterBehavior
                     float beforeWrap = motion.Length - Mathf.Min(0.0001f, step * 0.01f);
                     motion.Seek(beforeWrap);
                     graph.Evaluate(0f);
-                    var end = ReadPose(motion, beforeWrap, Quaternion.Inverse(root.rotation), root, hips, left, right);
+                    var end = ReadPose(motion, beforeWrap, Quaternion.Inverse(root.rotation), hips, left, right);
                     CharacterMotionTrackAudit.AddSeamWarning(poses[0], end, warnings);
                 }
-                features?.Finish(step);
+                features.Finish(step);
                 SetVelocities(track.IsLoop, poses, step);
                 track.Poses = poses;
                 track.RootPath = roots;
@@ -164,14 +215,13 @@ namespace ThreeC.CharacterBehavior
 
         // 读取脚部相对髋骨的姿势及同一逻辑时刻的双脚接触。
         private static CharacterFootPose ReadPose(CharacterMotionPlayable motion, float seconds, Quaternion inverse,
-            Transform root, Transform hips, Transform left, Transform right)
+            Transform hips, Transform left, Transform right)
         {
             if (!motion.TryRead(CharacterFootSampler.LeftContactCurve, seconds, out float leftValue) ||
                 !motion.TryRead(CharacterFootSampler.RightContactCurve, seconds, out float rightValue))
                 throw new InvalidOperationException("基础片段缺少足部接触曲线。");
             return new CharacterFootPose
             {
-                HasPelvis = 1, Pelvis = inverse * (hips.position - root.position),
                 Left = inverse * (left.position - hips.position), Right = inverse * (right.position - hips.position),
                 Contact = new Vector2(leftValue, rightValue)
             };

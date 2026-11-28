@@ -28,8 +28,8 @@ namespace ThreeC.CharacterBehavior
             if (!StartToken.HasValue || !(End > Start)) return this;
             bool starts = StartToken.TryConsume(ref cursor);
             if (starts == Behavior.ActionMotionStarted) return this;
-            var frame = Behavior.WithMotion(Behavior.Displacement, Behavior.ActionDisplacement, Behavior.ActionMotion,
-                Behavior.DisplacementProvider, Behavior.OrdinaryMovementSeconds, Behavior.MoveApproved, starts);
+            var frame = Behavior.WithMotion(Behavior.BaseDisplacement, Behavior.BaseActionDisplacement, Behavior.ActionMotion,
+                Behavior.BaseProvider, Behavior.OrdinaryMovementSeconds, Behavior.MoveApproved, starts);
             return new CharacterMotionSlice(Start, End, frame, Input, StartToken);
         }
     }

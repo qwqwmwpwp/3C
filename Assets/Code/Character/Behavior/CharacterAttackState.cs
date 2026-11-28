@@ -1,4 +1,3 @@
-using System;
 using UnityEngine;
 
 namespace ThreeC.CharacterBehavior
@@ -13,13 +12,53 @@ namespace ThreeC.CharacterBehavior
         [InspectorName("技能二")] SkillTwo = 4
     }
 
+    // 维护一次招式的独立时钟，并向时间线报告下个阶段边界。
+    internal sealed class CharacterAttackExecution
+    {
+        private readonly float entryEnd, activeEnd;
+        internal CharacterForwardMotion ForwardMotion; // 时间线复制其值，后续交还只更新当前招式。
+        internal double Elapsed { get; private set; }
+        internal float Duration { get; }
+        internal CharacterAttackPresentation Presentation { get; }
+        internal bool IsComplete => Elapsed >= Duration;
+        internal float Progress => Mathf.Clamp01((float)(Elapsed / Duration));
+        internal double NextBoundary => Elapsed < entryEnd ? entryEnd : Elapsed < activeEnd ? activeEnd :
+            Elapsed < Duration ? Duration : double.PositiveInfinity;
+        internal CharacterBehaviorPhase Phase => Elapsed < entryEnd ? CharacterBehaviorPhase.Startup :
+            Elapsed < activeEnd || activeEnd == Duration ? CharacterBehaviorPhase.Active : CharacterBehaviorPhase.Recovery;
+
+        // 进入招式时按本实例的时钟和朝向锁定前移及阶段边界。
+        internal CharacterAttackExecution(CharacterAttackDefinition definition, CharacterBehaviorContext context)
+        {
+            ForwardMotion = new CharacterForwardMotion(definition.FrozenForward, CharacterBehaviorId.Attack, context.SimulationTime, context.Facing);
+            entryEnd = definition.EntryBlendSeconds;
+            activeEnd = entryEnd + definition.ActiveSeconds;
+            Duration = definition.Duration;
+            Presentation = definition.CapturePresentation(context.Settings.AttackMoveBlendSeconds);
+        }
+
+        // 将当前执行时钟的阶段边界投影到角色时间轴，供真实马达和预测按值采样。
+        internal CharacterAttackMovementWindow CaptureMovement(double time, CharacterBehaviorPhase phases) =>
+            new CharacterAttackMovementWindow(phases, time + (entryEnd - Elapsed),
+                time + (activeEnd - Elapsed), time + (Duration - Elapsed));
+
+        // 将区间末时刻对齐到实际跨过的阶段或接续边界。
+        internal void Advance(float seconds, double boundary)
+        {
+            double end = Elapsed + seconds;
+            if (seconds >= (float)(boundary - Elapsed)) end = System.Math.Max(end, boundary);
+            Elapsed = boundary == Duration ? System.Math.Min(end, boundary) : end;
+        }
+
+        // 复制纯值时钟，预测副本独立推进。
+        internal CharacterAttackExecution CopyForPrediction() => (CharacterAttackExecution)MemberwiseClone();
+    }
+
     // 保存本步最终执行状态及其动画时钟、实例号和预输入观测。
     public readonly struct CharacterAttackState
     {
         public int StateId { get; }
         public string Name { get; }
-        [Obsolete("请使用 StateId。")]
-        public CharacterAttackMove Move => (CharacterAttackMove)StateId;
         public long InstanceId { get; }
         public CharacterBehaviorPhase Phase { get; }
         public float StartProgress { get; }
@@ -27,16 +66,15 @@ namespace ThreeC.CharacterBehavior
         public float Duration { get; }
         internal CharacterAttackPresentation Presentation { get; }
         internal double StartedAt { get; }
+        internal double? RecoveryMoveAt { get; }
         public double ElapsedSeconds { get; }
         public int BufferedStateId { get; }
-        [Obsolete("请使用 BufferedStateId。")]
-        public CharacterAttackMove BufferedMove => (CharacterAttackMove)BufferedStateId;
         public float LinkAtSeconds { get; }
         public string BufferResult { get; }
 
         // 将运行实例此刻的时钟及本状态的动画交接参数冻结成公开观测。
         internal CharacterAttackState(int id, string name, long instance, CharacterAttackExecution execution, float start, double startedAt,
-            in CharacterAttackPending pending, string result)
+            double? recoveryMoveAt, in CharacterAttackPending pending, string result)
         {
             StateId = id;
             Name = name;
@@ -47,6 +85,7 @@ namespace ThreeC.CharacterBehavior
             Duration = execution.Duration;
             Presentation = execution.Presentation;
             StartedAt = startedAt;
+            RecoveryMoveAt = recoveryMoveAt;
             ElapsedSeconds = execution.Elapsed;
             BufferedStateId = pending.Target.Id;
             LinkAtSeconds = (float)pending.At;

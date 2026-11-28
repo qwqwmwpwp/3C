@@ -19,7 +19,7 @@ namespace ThreeC.CharacterBehavior
         private float matchTurnAngle = 55f;
         [SerializeField, InspectorName("候选条件表")] internal GroundCandidateTable candidates;
 
-        [SerializeField, InspectorName("匹配特征与用途权重")] private GroundMatchTuning costs = new GroundMatchTuning();
+        [SerializeField, InspectorName("接触与步频评分")] private GroundMatchTuning costs = new GroundMatchTuning();
         [SerializeField, InspectorName("循环步频倍率范围")] private GroundPaceLimits paceLimits = new GroundPaceLimits();
 
         // 判断当前模式是否启用地面匹配评分。
@@ -31,12 +31,13 @@ namespace ThreeC.CharacterBehavior
         // 将显式搜索库、候选条件及评分参数写入本次角色装配。
         internal void Apply(CharacterAnimationConfiguration config)
         {
+            if (motionMatching != CharacterMatchMode.Apply && motionMatching != CharacterMatchMode.Rules)
+                throw new GroundBindingException($"地面匹配模式 {(int)motionMatching} 无效。");
             var database = config.PlaybackLibrary;
             config.SearchLibraries = new GroundSearchLibraries(database, config.GroundBindings);
             config.CandidatePolicy = GroundCandidatePolicy.Bind(candidates, config.SearchLibraries, config.Decisions);
             string issue = config.SearchLibraries.BindingIssue ?? config.CandidatePolicy.Issue;
             if (issue != null) throw new GroundBindingException(issue);
-            config.FeatureLayout = config.SearchLibraries.Layout;
             config.MatchCosts = costs?.Snapshot() ?? new GroundMatchTuning();
             config.PaceLimits = paceLimits;
             config.MatchMode = motionMatching;

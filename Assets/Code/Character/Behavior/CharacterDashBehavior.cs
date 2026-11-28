@@ -22,25 +22,12 @@ namespace ThreeC.CharacterBehavior
         public CharacterFrozenMotion FreezeMotion(in CharacterMotionCapture capture) =>
             new CharacterFrozenDashMotion(state);
 
-        /// <summary>只读判断冲刺请求和体力是否满足启动条件。</summary>
-        public override bool Evaluate(CharacterBehaviorContext context) =>
-            CanStart(context, context.DashCooldownRemaining) && CharacterStaminaBlackboard.CanAfford(context.StaminaRemaining, GetStaminaCost(context));
-
         // 在实际准入处区分没有有效按下、冷却和无效的冲刺时长或速度。
         protected override CharacterBehaviorRejectReason CheckRequest(CharacterBehaviorContext context)
         {
             if (!context.Input.DashPressed || IsActive) return CharacterBehaviorRejectReason.StateCondition;
             if (Cooldown > 0f) return CharacterBehaviorRejectReason.Cooldown;
             return HasValidMotion(context.Settings) ? CharacterBehaviorRejectReason.None : CharacterBehaviorRejectReason.InvalidConfiguration;
-        }
-
-        // 用指定来源的冷却判断公开查询或本实例的启动请求。
-        private bool CanStart(CharacterBehaviorContext context, float cooldown)
-        {
-            if (IsActive || !context.Input.DashPressed || cooldown > 0f)
-                return false;
-
-            return HasValidMotion(context.Settings);
         }
 
         // 使用实际运动采用的回退数值检查能否产生有效位移。

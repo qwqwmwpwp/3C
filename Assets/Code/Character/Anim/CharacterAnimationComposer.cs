@@ -12,7 +12,7 @@ namespace ThreeC.CharacterBehavior
         private CharacterAnimationRule strategyRule;
         private readonly Dictionary<string, CharacterAnimationDemand> active =
             new Dictionary<string, CharacterAnimationDemand>();
-        private readonly Dictionary<string, long> latestInstances; // 宿主生命周期内每个键已分配的最大实例号。
+        internal CharacterActionIngress Actions { get; }
         private readonly CharacterActionSchedule schedule = new CharacterActionSchedule();
         private readonly List<string> rankedKeys = new List<string>(); // 仅在动作实例新增或退出时更新顺序。
         private long submissionOrder;
@@ -26,15 +26,15 @@ namespace ThreeC.CharacterBehavior
         private readonly List<CharacterActionPlayback> retiring = new List<CharacterActionPlayback>();
         internal IReadOnlyList<CharacterActionPlayback> Retiring => retiring;
 
-        internal long PublishedEndVersion { get; private set; } // 仅实际发布新终态时递增。
+        internal long PublishedEndVersion => Actions.PublishedEndVersion;
         internal double Time => presentationTime;
         internal double NextActivation => schedule.Next;
         internal double? EvaluatingAt => evaluatingAt;
 
-        // 更新规划与显式请求共用的角色时刻。
+        // 更新本次封存输入用于选姿的角色时刻。
         internal void SetTime(double now) => presentationTime = evaluatingAt ?? now;
 
-        // 动画事件中的请求沿用当前原生求值区间的截止时刻。
+        // 原生事件可以查询此段图求值的截止时刻。
         internal void BeginSegment(double at) { evaluatingAt = at; presentationTime = at; }
 
         // 回到本次提交的角色帧末，各请求仍保留各自生效时刻。
@@ -48,16 +48,12 @@ namespace ThreeC.CharacterBehavior
         internal void BeginPlan() => planning = true;
         internal void FinishPlan() => planning = false;
 
-#if UNITY_EDITOR
-        internal CharacterPlaybackHistory History { get; set; }
-#endif
-
         // 在真实下发之后记录开始，忽略重复下发和已失效的句柄。
         internal void Start(CharacterActionPlayback playback)
         {
             if (playback?.Start() != true) return;
 #if UNITY_EDITOR
-            History?.Record(playback);
+            Actions.History?.Record(playback);
 #endif
         }
 
@@ -65,25 +61,15 @@ namespace ThreeC.CharacterBehavior
         internal void PublishReceipts(CharacterPlaybackEndSource discarded = CharacterPlaybackEndSource.None)
         {
             planning = false;
-            foreach (var playback in receipts) PublishEnd(playback, discarded);
+            foreach (var playback in receipts) Actions.PublishEnd(playback, discarded);
             receipts.Clear();
         }
 
-        // 冻结终态后向选中角色的历史写入一次结果。
-        private void PublishEnd(CharacterActionPlayback playback, CharacterPlaybackEndSource discarded = CharacterPlaybackEndSource.None)
-        {
-            if (!playback.PublishEnd(discarded)) return;
-            PublishedEndVersion++;
-#if UNITY_EDITOR
-            History?.Record(playback);
-#endif
-        }
-
-        // 使用宿主的编号高水位建立当前装配独有的活动集合。
+        // 让当前装配独占实际活动集合，并向宿主公布已交付的归属与回执。
         public CharacterAnimationComposer(IReadOnlyDictionary<string, CharacterAnimationRule> rules, Predicate<string> hasBinding,
-            Dictionary<string, long> latestInstances)
+            CharacterActionIngress actions)
         {
-            this.latestInstances = latestInstances;
+            Actions = actions;
             this.rules = rules;
             this.hasBinding = hasBinding;
         }
@@ -97,7 +83,7 @@ namespace ThreeC.CharacterBehavior
         // 移除装配变更前仍占用该键的请求。
         internal void WithdrawKey(string key)
         {
-            schedule.RemoveWhere(row => row.Key == key, handle => CloseUnavailable(handle, CharacterPlaybackEndSource.ModuleRemoved));
+            schedule.RemoveWhere(row => row.Key == key, handle => Actions.Close(handle, CharacterPlaybackEndSource.ModuleRemoved));
             if (active.TryGetValue(key, out var demand))
                 End(key, demand.InstanceId, CharacterActionPlaybackStatus.Withdrawn, CharacterPlaybackEndSource.ModuleRemoved);
         }
@@ -105,87 +91,44 @@ namespace ThreeC.CharacterBehavior
         public IEnumerable<string> ActiveKeys => active.Keys;
         public bool HasActive(string key) => key != null && active.ContainsKey(key);
 
-        // 查询一个具体的持续请求是否仍由本角色保留。
-        internal bool HasAction(string key, long instanceId) => key != null &&
-            active.TryGetValue(key, out var demand) && demand.InstanceId == instanceId;
-
-        // 返回该键下一次可用的实例号；编号耗尽后拒绝新请求。
-        public long NextInstance(string key)
+        // 将读批已核对素材身份的回执按其原始生效时刻加入预约。
+        internal void Schedule(in CharacterAnimationRequest request, CharacterActionPlayback playback)
         {
-            latestInstances.TryGetValue(key, out long latest);
-            return latest < long.MaxValue ? latest + 1 : 0;
+            schedule.Add(CreateDemand(request, rules[request.SemanticKey], ++submissionOrder, playback));
+            playback.Delivered = true;
         }
 
-        // 将同一语义键的持续请求分配到新的实例号，供调用方后续只更新这个实例。
-        public CharacterAnimationRequest Hold(string key, float weight)
+        // 在命令所属的读批内更新时钟，未起播的提前撤销按其独立时刻重排。
+        internal void EndPlayback(CharacterActionPlayback playback, double at, float? fade, bool release, double now)
         {
-            if (string.IsNullOrWhiteSpace(key)) return default;
-            var request = new CharacterAnimationRequest(key, NextInstance(key), weight);
-            return Submit(request) ? request : default;
+            if (!playback.Delivered || playback.CommandOwner != Actions) return;
+            var control = playback.Control;
+            if (!control.Change(at, fade, release, now, out bool reschedule, out double? stop)) return;
+            if (stop.HasValue)
+                playback.Cancel(stop.Value, CharacterActionPlaybackStatus.Withdrawn, CharacterPlaybackEndSource.ExplicitWithdrawal);
+            playback.Control = control;
+            if (!reschedule) return;
+            if (control.Closed)
+                schedule.RemoveWhere(row => row.Playback == playback, handle => Actions.Close(handle, CharacterPlaybackEndSource.ExplicitWithdrawal));
+            else schedule.Reschedule(playback);
         }
 
-        // 只根据语义键和本次调用的参数建立播放时钟。
-        public CharacterActionPlayback PlayOnce(in CharacterOneShotRequest request, CharacterAnimationResourceCatalog resources, double at)
-        {
-            if (!resources.TryClock(request, at, out var clock, out int clipId)) return null;
-            long id = NextInstance(request.Key);
-            if (id == 0) return null;
-            var playback = new CharacterActionPlayback(request.Key, id, clock, clipId);
-            var semantic = new CharacterAnimationRequest(request.Key, id, request.Weight);
-            latestInstances[request.Key] = id;
-            schedule.Add(CreateDemand(semantic, rules[request.Key], ++submissionOrder, playback));
-#if UNITY_EDITOR
-            History?.Record(playback);
-#endif
-            return playback;
-        }
-
-        // 将定时淡出绑定到当前宿主仍在使用的句柄。
-        public bool FadeOut(CharacterActionPlayback playback, double at, float seconds)
-        {
-            if (!Owns(playback) || double.IsNaN(at) || double.IsInfinity(at) ||
-                !(seconds >= 0f) || float.IsInfinity(seconds) || at >= playback.Clock.FadeAt) return false;
-            playback.FadeOut(at, seconds);
-            return true;
-        }
-
-        // 安排合法播放区间的截止点，由真实图补完截至该时刻的事件后发布终态。
-        public bool Cancel(CharacterActionPlayback playback, double at)
-        {
-            if (playback == null || double.IsNaN(at) || double.IsInfinity(at)) return false;
-            if (at <= playback.Clock.Start && schedule.Contains(playback))
-            {
-                if (!schedule.StopBeforeStart(playback, at)) return false;
-                if (at <= presentationTime)
-                    schedule.RemoveWhere(row => row.Playback == playback, handle => CloseUnavailable(handle, CharacterPlaybackEndSource.ExplicitWithdrawal));
-                return true;
-            }
-            if (!Owns(playback) || at >= playback.Clock.StopAt) return false;
-            playback.Cancel(at, CharacterActionPlaybackStatus.Withdrawn, CharacterPlaybackEndSource.ExplicitWithdrawal);
-            return true;
-        }
-
-        // 验证句柄所属的宿主和实例，拒绝来自旧代次或其他角色的请求。
-        private bool Owns(CharacterActionPlayback playback) => playback != null &&
-            (active.TryGetValue(playback.Key, out var demand) && demand.Playback == playback || schedule.Contains(playback));
-
-        // 更新相同实例的需求，新实例抢占同键旧实例。
-        public bool Submit(CharacterAnimationRequest request)
+        // 按封存顺序接收已分配的持续实例，更新命令只修改仍活动的同一实例。
+        internal void Submit(CharacterAnimationRequest request, double at, bool newInstance)
         {
             string key = request.SemanticKey;
-            if (key == null || request.InstanceId <= 0 || !rules.TryGetValue(key, out var rule)) return false;
-            ActivateThrough(presentationTime);
-            if (active.TryGetValue(key, out var current) && current.InstanceId == request.InstanceId)
-            {
-                if (current.Playback != null) return false;
-                var updated = new CharacterAnimationRequest(key, request.InstanceId, request.Weight, current.StartNormalizedTime);
-                active[key] = CreateDemand(updated, rule, current.SubmissionOrder);
-                return true;
-            }
-            if (latestInstances.TryGetValue(key, out long latest) && request.InstanceId <= latest) return false;
-            latestInstances[key] = request.InstanceId;
-            Activate(CreateDemand(request, rule, ++submissionOrder), presentationTime);
-            return true;
+            ActivateThrough(at);
+            if (newInstance) Activate(CreateDemand(request, rules[key], ++submissionOrder), at);
+            else UpdateExisting(request);
+        }
+
+        // 只更新仍持有的原实例；暂停交接无需激活其他等候中的预约。
+        internal void UpdateExisting(CharacterAnimationRequest request)
+        {
+            string key = request.SemanticKey;
+            if (!active.TryGetValue(key, out var current) || current.Playback != null || current.InstanceId != request.InstanceId) return;
+            var updated = new CharacterAnimationRequest(key, request.InstanceId, request.Weight, current.StartNormalizedTime);
+            active[key] = CreateDemand(updated, current.Rule, current.SubmissionOrder);
         }
 
         // 逐个处理已到期预约，未到时的请求保留在独立时间线上。
@@ -194,7 +137,7 @@ namespace ThreeC.CharacterBehavior
             bool changed = false;
             while (schedule.TryTake(through, out var demand, out bool cancelled))
             {
-                if (cancelled) CloseUnavailable(demand.Playback, CharacterPlaybackEndSource.ExplicitWithdrawal);
+                if (cancelled) Actions.Close(demand.Playback, CharacterPlaybackEndSource.ExplicitWithdrawal);
                 else Activate(demand, demand.Playback.Clock.Start);
                 changed = true;
             }
@@ -219,6 +162,7 @@ namespace ThreeC.CharacterBehavior
                     if (demand.Playback != null)
                     {
                         demand.Playback.Cancel(currentStart, CharacterActionPlaybackStatus.Interrupted, CharacterPlaybackEndSource.ArbitrationLost);
+                        demand.Playback.CommandOwner = null;
                         retiring.Add(demand.Playback);
                     }
                     return;
@@ -229,13 +173,14 @@ namespace ThreeC.CharacterBehavior
             while (index > 0 && demand.Precedes(active[rankedKeys[index - 1]])) index--;
             rankedKeys.Insert(index, key);
             active[key] = demand;
+            Actions.Activated(key, demand.InstanceId, demand.Playback == null);
             ownership.Add(demand, at);
         }
 
         // 按语义键撤销调用者指定的实例。
-        public bool Withdraw(string key, long instanceId) =>
+        internal bool Withdraw(string key, long instanceId, double at) =>
             key != null && active.TryGetValue(key, out var demand) && demand.Playback == null &&
-            End(key, instanceId, CharacterActionPlaybackStatus.Withdrawn, CharacterPlaybackEndSource.ExplicitWithdrawal);
+            EndAt(key, instanceId, CharacterActionPlaybackStatus.Withdrawn, CharacterPlaybackEndSource.ExplicitWithdrawal, at);
 
         // 先从仲裁集合移出指定实例，再暂存或提交其唯一终态。
         public bool End(string key, long instanceId, CharacterActionPlaybackStatus status, CharacterPlaybackEndSource source) =>
@@ -249,6 +194,8 @@ namespace ThreeC.CharacterBehavior
             active.Remove(key);
             ownership.Close(demand, at);
             var playback = demand.Playback;
+            Actions.Ended(key, instanceId);
+            if (playback != null) playback.CommandOwner = null;
             if (playback != null && playback.Clock.Valid && status != CharacterActionPlaybackStatus.Completed)
             {
                 playback.Cancel(at, status, source);
@@ -258,7 +205,7 @@ namespace ThreeC.CharacterBehavior
             if (playback != null && playback.QueueEnd(status, source))
             {
                 if (planning) receipts.Add(playback);
-                else PublishEnd(playback);
+                else Actions.PublishEnd(playback);
             }
             return true;
         }
@@ -287,7 +234,9 @@ namespace ThreeC.CharacterBehavior
                 if (playback == null || !playback.Clock.Valid || playback.Clock.End > through) continue;
                 rankedKeys.RemoveAt(i);
                 active.Remove(demand.Key);
+                Actions.Ended(demand.Key, demand.InstanceId);
                 ownership.Close(demand, playback.Clock.End);
+                playback.CommandOwner = null;
                 retiring.Add(playback);
             }
             return activated;
@@ -303,7 +252,7 @@ namespace ThreeC.CharacterBehavior
                 !available || playback.StopSource == default ? CharacterActionPlaybackStatus.Interrupted : playback.StopStatus;
             var reason = finished ? CharacterPlaybackEndSource.ClipFinished : !available ? CharacterPlaybackEndSource.ResourceUnavailable :
                 playback.StopSource == default ? CharacterPlaybackEndSource.WindowExpired : playback.StopSource;
-            if (playback.QueueEnd(status, reason)) PublishEnd(playback);
+            if (playback.QueueEnd(status, reason)) Actions.PublishEnd(playback);
         }
 
         // 同素材图重建保留逻辑句柄；映射消失或真正换片段时终结旧请求。
@@ -315,14 +264,14 @@ namespace ThreeC.CharacterBehavior
         // 已激活的请求保留冻结参数，只有实际绑定到不同素材时才撤回。
         internal void RetireChangedClips(CharacterAnimationResourceCatalog resources)
         {
-            schedule.RemoveWhere(row => resources.OneShotClipId(row.Key) != row.Playback.ClipId,
-                handle => CloseUnavailable(handle, CharacterPlaybackEndSource.ResourceUnavailable));
+            schedule.RemoveWhere(row => resources.ActionResources.ClipId(row.Key) != row.Playback.ClipId,
+                handle => Actions.Close(handle, CharacterPlaybackEndSource.ResourceUnavailable));
             for (int i = rankedKeys.Count - 1; i >= 0; i--)
             {
                 var demand = active[rankedKeys[i]];
                 var playback = demand.Playback;
                 if (playback == null) continue;
-                if (playback.ClipId != 0 && resources.OneShotClipId(demand.Key) == playback.ClipId) continue;
+                if (playback.ClipId != 0 && resources.ActionResources.ClipId(demand.Key) == playback.ClipId) continue;
                 End(demand.Key, demand.InstanceId, CharacterActionPlaybackStatus.Interrupted, CharacterPlaybackEndSource.ResourceUnavailable);
             }
         }
@@ -427,8 +376,8 @@ namespace ThreeC.CharacterBehavior
         {
             var source = CharacterPlaybackEndSource.ResourceUnavailable;
             PublishReceipts(source);
-            schedule.RemoveWhere(_ => true, handle => CloseUnavailable(handle, source));
-            foreach (var handle in retiring) CloseUnavailable(handle, source);
+            schedule.RemoveWhere(_ => true, handle => Actions.Close(handle, source));
+            foreach (var handle in retiring) Actions.Close(handle, source);
             retiring.Clear();
             ownership.Clear();
             previousSelection = default;
@@ -440,16 +389,10 @@ namespace ThreeC.CharacterBehavior
                 {
                     rankedKeys.RemoveAt(i);
                     active.Remove(demand.Key);
-                    CloseUnavailable(demand.Playback, source);
+                    Actions.Ended(demand.Key, demand.InstanceId);
+                    Actions.Close(demand.Playback, source);
                 }
             }
-        }
-
-        // 无法继续求值时按是否真实起播发布唯一终态。
-        private void CloseUnavailable(CharacterActionPlayback handle, CharacterPlaybackEndSource source)
-        {
-            if (handle.QueueEnd(handle.HasStarted ? CharacterActionPlaybackStatus.Interrupted : CharacterActionPlaybackStatus.Withdrawn, source))
-                PublishEnd(handle);
         }
 
         // 结束本角色当前的全部请求，回执在角色重置后仍然可查。
@@ -462,14 +405,14 @@ namespace ThreeC.CharacterBehavior
                 var demand = active[rankedKeys[i]];
                 End(demand.Key, demand.InstanceId, CharacterActionPlaybackStatus.Withdrawn, source);
             }
-            schedule.RemoveWhere(_ => true, handle => CloseUnavailable(handle, source));
+            schedule.RemoveWhere(_ => true, handle => Actions.Close(handle, source));
             submissionOrder = 0;
             while (retiring.Count > 0)
             {
                 var old = retiring[retiring.Count - 1];
                 retiring.RemoveAt(retiring.Count - 1);
                 if (old.QueueEnd(old.HasStarted ? CharacterActionPlaybackStatus.Interrupted : CharacterActionPlaybackStatus.Withdrawn, source))
-                    PublishEnd(old);
+                    Actions.PublishEnd(old);
             }
             previousSelection = default;
             ownership.Clear();

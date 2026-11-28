@@ -13,6 +13,25 @@ namespace ThreeC.CharacterBehavior
         private GroundTrackGait gait;
         internal GroundPoseQuery Query => new GroundPoseQuery(GroundMotionUse.Turn, gait, speed, angle);
 
+        // 以渲染裁决的原始生效时刻和事件号试算换向；固定步追上时仍使用同一事件号。
+        internal GroundInputTurn ForIntent(in AnimationGroundIntent intent, double now,
+            in CharacterAnimationMotion motion, string previousGait)
+        {
+            var trial = (GroundInputTurn)MemberwiseClone();
+            trial.Step = 0;
+            trial.Direction = new Vector3(intent.Direction.x, 0f, intent.Direction.y).normalized;
+            if (intent.Control != GroundIntentControl.Moving || intent.PreviousDirection == Vector2.zero ||
+                now - intent.DirectionTime > window || motion.ActualSpeed < minimumSpeed) return trial;
+            var from = new Vector3(intent.PreviousDirection.x, 0f, intent.PreviousDirection.y);
+            float change = Vector3.SignedAngle(from, trial.Direction, Vector3.up);
+            if (Mathf.Abs(change) < threshold) return trial;
+            trial.Step = -intent.DirectionRevision;
+            trial.angle = change <= -179.999f ? 180f : change;
+            trial.speed = motion.ActualSpeed;
+            trial.gait = GroundPoseQuery.GaitOf(previousGait);
+            return trial;
+        }
+
         // 仅在候选策略具有合法的急转启用行时采样输入边沿。
         internal static GroundInputTurn Bind(CharacterAnimationConfiguration config, float window) =>
             config.CandidatePolicy?.SupportsInputTurn == true ? new GroundInputTurn(config, window) : null;

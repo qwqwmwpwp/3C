@@ -12,61 +12,56 @@ namespace ThreeC.CharacterBehavior
         internal readonly float DeltaTime;
         internal readonly CharacterBoneObservations Bones;
         internal readonly CharacterTrajectoryObservations Trajectory;
-        internal readonly CharacterGroundTrajectory OriginalTrajectory;
-        private readonly AnimationTrajectoryPublication publication;
-        private readonly CharacterBasePoseSetup setup;
-        internal IAnimationTrajectorySnapshot Forecast => publication.Snapshot;
-        internal bool ForecastEnabled => publication.Enabled;
+        internal readonly AnimationGroundIntent GroundIntent;
+        internal readonly bool RevisedGroundIntent;
+        internal readonly bool LateSelection;
+        internal readonly long PublicationRevision;
+        internal readonly double GroundTime;
 
-        // 以渲染时间采集当前策略的轨迹样本，保留直接观测供该策略按需投影。
+        // 以源帧时钟冻结实测与可信预测；旧求解的方向尚未跟上时只保留实测历史。
         internal CharacterPresentationInput(CharacterAnimationMovement frame, CharacterAnimationContext context,
             CharacterAnimationMotion motion, AnimationTrajectoryPublication published, CharacterPlaybackObservation observation,
-            CharacterFootObservation feet, float dt, double now, CharacterBoneObservations bones, CharacterBasePoseSetup setup)
+            CharacterFootObservation feet, float dt, double now, CharacterBoneObservations bones, CharacterBasePoseSetup setup,
+            in AnimationGroundIntent groundIntent, float orientationSeconds)
         {
             Frame = frame;
             Context = context;
-            publication = published;
-            this.setup = setup;
-            OriginalTrajectory = motion.Trajectory;
+            GroundIntent = groundIntent;
+            GroundTime = now;
+            LateSelection = false;
+            PublicationRevision = published.PublicationRevision;
+            bool awaitingStep = groundIntent.Revision > 0 && !groundIntent.Matches(frame);
+            RevisedGroundIntent = awaitingStep && (published.Snapshot == null || !published.Snapshot.Available);
             Bones = bones;
-            Motion = motion;
+            var path = motion.Path.At(now, published);
+            if (RevisedGroundIntent) path = path.AtSettledTime().WithoutFuture();
+            Motion = motion.WithPath(path, orientationSeconds: orientationSeconds);
             Observation = observation;
             Feet = feet;
             DeltaTime = dt;
             Time = now;
-            Trajectory = setup.CaptureTrajectory(published.Snapshot, now);
+            Trajectory = setup.CaptureTrajectory(path);
         }
 
-        // 重新发布时使用原采集时刻和新冻结来源重新读取声明的轨迹点。
-        private CharacterPresentationInput(in CharacterPresentationInput captured, AnimationTrajectoryPublication published)
+        // 提交前重建地面视图，采用当前有效发布；许可变化或撤回时仅以最新实测和可靠脚姿准备动作。
+        internal CharacterPresentationInput(in CharacterPresentationInput captured, in AnimationGroundIntent groundIntent,
+            in CharacterAnimationMovement frame, in CharacterAnimationMotion motion, double now,
+            in AnimationTrajectoryPublication published, float orientationSeconds)
         {
             this = captured;
-            publication = published;
-            Trajectory = setup?.CaptureTrajectory(published.Snapshot, Time) ?? default;
-        }
-
-        // 保留整个批次的快照，仅更新策略自身派生的运动观测。
-        internal CharacterPresentationInput(in CharacterPresentationInput captured, in CharacterAnimationMotion motion)
-        {
-            this = captured;
-            Motion = motion;
-        }
-
-        // 同一帧状态变更只影响候选条件，仍沿用该批次的所有运动观测。
-        private CharacterPresentationInput(in CharacterPresentationInput captured, in CharacterAnimationContext context)
-        {
-            this = captured;
-            Context = context;
-        }
-
-        // 为待提交的批次更新当前状态。
-        internal CharacterPresentationInput WithContext(in CharacterAnimationContext context) => new CharacterPresentationInput(this, context);
-
-        // 检测开关、撤回、发布及来源替换，使最终选姿使用同一来源的所有样本。
-        internal CharacterPresentationInput RefreshForecast(AnimationTrajectoryPublication published, out bool changed)
-        {
-            changed = publication.Enabled != published.Enabled || !ReferenceEquals(Forecast, published.Snapshot);
-            return changed ? new CharacterPresentationInput(this, published) : this;
+            Frame = frame;
+            GroundIntent = groundIntent;
+            LateSelection = true;
+            PublicationRevision = published.PublicationRevision;
+            GroundTime = now;
+            if (groundIntent.Revision != 0) Context = groundIntent.Context;
+            bool changedIntent = captured.GroundIntent.Revision != groundIntent.Revision;
+            bool hasVerifiedFuture = published.Snapshot != null && published.Snapshot.Available;
+            RevisedGroundIntent = changedIntent || groundIntent.Revision != 0 && !groundIntent.Matches(frame);
+            bool measuredOnly = motion.ExternallyControlled || !hasVerifiedFuture && (RevisedGroundIntent || published.Enabled);
+            var path = measuredOnly ? motion.Path.AtSettledTime().WithoutFuture() : motion.Path.At(now, published);
+            Motion = motion.WithPath(path, orientationSeconds: orientationSeconds);
+            Trajectory = default;
         }
     }
 }

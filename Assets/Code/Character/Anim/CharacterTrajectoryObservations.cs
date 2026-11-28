@@ -18,22 +18,22 @@ namespace ThreeC.CharacterBehavior
     // 保存某个模拟时刻的已声明轨迹样本及原始不可变轨迹快照。
     public readonly struct CharacterTrajectoryObservations
     {
-        public readonly IAnimationTrajectorySnapshot Snapshot;
-        public readonly double Time;
+        public readonly AnimationMotionPath Path;
+        public IAnimationTrajectorySnapshot Snapshot => Path.Snapshot;
+        public double Time => Path.Time;
         private readonly long catalogId;
         private readonly AnimationTrajectorySample?[] samples;
 
         // 在采集阶段按声明时间向同一个冻结来源取值，缺失样本保持空值。
-        internal CharacterTrajectoryObservations(IAnimationTrajectorySnapshot snapshot, double time, long catalogId, float[] offsets)
+        internal CharacterTrajectoryObservations(in AnimationMotionPath path, long catalogId, float[] offsets)
         {
-            Snapshot = snapshot;
-            Time = time;
+            Path = path;
             this.catalogId = catalogId;
             samples = null;
-            if (snapshot == null || offsets.Length == 0) return;
+            if (offsets.Length == 0) return;
             samples = new AnimationTrajectorySample?[offsets.Length];
             for (int i = 0; i < offsets.Length; i++)
-                if (snapshot.TrySample(time, offsets[i], out var sample)) samples[i] = sample;
+                if (path.TrySample(offsets[i], out var sample)) samples[i] = sample;
         }
 
         // 读取已声明时刻的完整三维样本；撤回、越界或其他角色的句柄返回失败。

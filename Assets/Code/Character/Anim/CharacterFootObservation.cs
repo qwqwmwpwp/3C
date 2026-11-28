@@ -4,12 +4,11 @@ using UnityEngine.Animations;
 
 namespace ThreeC.CharacterBehavior
 {
-    // 携带一次原始双脚、骨盆及查询历史样本的值快照。
+    // 保存双脚姿态、片段接触置信度与骨骼历史的时间游标。
     internal struct CharacterFootObservation
     {
         private const float PlantedContact = 0.7f, UnloadedContact = 0.45f, MinimumSupportEvidence = 0.6f;
-        public CharacterFootPose Pose, Past;
-        public float PastSeconds;
+        public CharacterFootPose Pose;
         public double Time;
         public int Cursor, Samples;
         public byte Count;
@@ -73,28 +72,6 @@ namespace ThreeC.CharacterBehavior
         public Vector2 ClipContacts;
         public Vector2 ClipConfidence;
 
-        // 将一次查询所需的当前和过去姿态复制到值快照，规划线程无需访问原生缓冲。
-        internal static CharacterFootObservation Snapshot(CharacterFootObservation latest,
-            NativeArray<CharacterFootObservation> ring, float age)
-        {
-            if (age <= 0f || latest.Count < 2) return latest;
-            double target = latest.Time - age;
-            var newer = latest;
-            for (int i = 1; i < latest.Samples; i++)
-            {
-                var older = ring[(latest.Cursor - i + ring.Length) % ring.Length];
-                if (older.Time <= target)
-                {
-                    float fraction = (float)((target - older.Time) / (newer.Time - older.Time));
-                    latest.Past = CharacterFootPose.Interpolate(older.Pose, newer.Pose, fraction);
-                    latest.PastSeconds = age;
-                    break;
-                }
-                newer = older;
-            }
-            return latest;
-        }
-
         // 绑定相对髋部采集双脚位置所需的骨骼和模型朝向。
         public static bool TryBind(Animator animator, out CharacterFootSampler sampler)
         {
@@ -128,12 +105,10 @@ namespace ThreeC.CharacterBehavior
             Vector3 origin = hips.GetPosition(stream);
             var sample = new CharacterFootPose
             {
-                HasPelvis = 1, Pelvis = inverse * (origin - basis.GetPosition(stream)),
                 Left = inverse * (left.GetPosition(stream) - origin),
                 Right = inverse * (right.GetPosition(stream) - origin),
                 Contact = ClipContacts
             };
-            if (float.IsNaN(sample.Pelvis.sqrMagnitude) || float.IsInfinity(sample.Pelvis.sqrMagnitude)) sample.HasPelvis = 0;
             if (before.Count > 0)
             {
                 sample.LeftVelocity = (sample.Left - before.Pose.Left) / dt;

@@ -18,13 +18,13 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 同一裁决中发生重入时，先交回旧实例的许可再投递新请求。
-        internal void Observe(in CharacterBehaviorObservation frame, bool seed)
+        internal void Observe(in CharacterBehaviorObservation frame, bool seed, bool settled)
         {
             var step = frame.Behavior;
             var id = Rule.BehaviorId;
             bool active = id == CharacterBehaviorId.Move ? step.MoveApproved : (step.ActiveBehaviors & id) != 0;
             bool began = id == CharacterBehaviorId.Move ? step.MoveStarted : (step.StartedBehaviors & id) != 0;
-            attack?.Observe(frame, active, seed);
+            attack?.Observe(frame, active, seed, settled);
             grant?.Observe(frame, active, began, seed);
             pulse?.Observe(frame, active, began, seed);
         }

@@ -10,7 +10,7 @@ MonoBehaviour:
   m_Enabled: 1
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: b67e122f2509489a8405528d29eec987, type: 3}
-  m_Name: 盾牌匹配特征
+  m_Name: 持盾急转匹配特征
   m_EditorClassIdentifier:
   Channels:
   - Kind: 0
@@ -85,35 +85,40 @@ MonoBehaviour:
     Time: 0
     Weight: 0.08
     Scale: 0.45
-  - Kind: 3
-    Bone: 0
-    Reference: 0
-    Space: 0
-    Group: 8
+  PathChannels:
+  - Uses: 4
+    Kind: 0
     Time: 0.15
+    Optional: 1
     Weight: 1
     Scale: 0.5
-  - Kind: 4
-    Bone: 0
-    Reference: 0
-    Space: 0
-    Group: 8
+  - Uses: 4
+    Kind: 2
     Time: 0.15
+    Optional: 1
     Weight: 1
     Scale: 45
-  - Kind: 3
-    Bone: 0
-    Reference: 0
-    Space: 0
-    Group: 8
+  - Uses: 4
+    Kind: 0
     Time: 0.3
+    Optional: 1
     Weight: 1
     Scale: 0.5
-  - Kind: 4
-    Bone: 0
-    Reference: 0
-    Space: 0
-    Group: 8
+  - Uses: 4
+    Kind: 2
     Time: 0.3
+    Optional: 1
     Weight: 1
     Scale: 45
+  - Uses: 4
+    Kind: 1
+    Time: 0
+    Optional: 1
+    Weight: 0.45
+    Scale: 3
+  - Uses: 4
+    Kind: 1
+    Time: 0.5
+    Optional: 1
+    Weight: 1
+    Scale: 3

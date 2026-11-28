@@ -27,7 +27,6 @@ namespace ThreeC.CharacterBehavior
         internal readonly GroundFeatureLayout[] Layouts;
         internal readonly string[] Names, Issues;
         internal readonly int[] TrackCounts;
-        internal readonly GroundFeatureLayout Layout;
         internal readonly string Issue;
         internal readonly List<GroundLibraryTrack> Tracks = new List<GroundLibraryTrack>();
         private readonly Dictionary<string, int>[] keys;
@@ -127,9 +126,8 @@ namespace ThreeC.CharacterBehavior
                 if (eligible.Length == 0)
                 { Issues[i] = "没有可用轨道：" + (db.BakedTracks.Length > 0 ? BoundTrackIssue(i, db.BakedTracks[0]) : "未烘焙候选"); continue; }
                 Layouts[i] = new GroundFeatureLayout(db.Groups.Schema, eligible);
-                if (!Layouts[i].Active && db.Groups.Schema && db.Groups.Schema.Channels?.Length > 0)
+                if (!Layouts[i].Active)
                 { Issues[i] = Layouts[i].Status; continue; }
-                if (Layout == null || db == primary) Layout = Layouts[i];
             }
             var notes = new List<string>();
             for (int i = 0; i < count; i++)
@@ -200,7 +198,7 @@ namespace ThreeC.CharacterBehavior
         {
             if (a == null || b == null) return "缺少可用的评分布局";
             if (a.Active != b.Active || a.Available != b.Available || a.Fingerprint != b.Fingerprint ||
-                a.LegacyPelvis != b.LegacyPelvis || a.Windows != b.Windows || a.Channels.Length != b.Channels.Length)
+                a.Channels.Length != b.Channels.Length || a.PathChannels.Length != b.PathChannels.Length)
                 return "评分通道、有效维度或采样时间窗与参考库不同";
             for (int i = 0; i < a.Channels.Length; i++)
             {
@@ -208,6 +206,14 @@ namespace ThreeC.CharacterBehavior
                 var y = b.Channels[i];
                 if (x.Group != y.Group || x.Weight != y.Weight || x.Scale != y.Scale)
                     return $"评分通道 {i} 的分组、权重或尺度与参考库不同";
+            }
+            for (int i = 0; i < a.PathChannels.Length; i++)
+            {
+                var x = a.PathChannels[i];
+                var y = b.PathChannels[i];
+                if (x.Uses != y.Uses || x.Kind != y.Kind || x.Time != y.Time || x.Optional != y.Optional ||
+                    x.Weight != y.Weight || x.Scale != y.Scale)
+                    return $"轨迹通道 {i} 的用途、时刻、必需性或计分参数与参考库不同";
             }
             return null;
         }

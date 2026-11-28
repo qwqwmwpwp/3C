@@ -10,6 +10,7 @@ namespace ThreeC.CharacterBehavior
         private readonly CharacterBehaviorFrameResult behavior;
         private readonly CharacterInputSnapshot input;
         private readonly Vector2 ordinaryVelocity;
+        private readonly double permitUntil;
         private readonly CharacterBehaviorId provider;
         private readonly CharacterFrozenMotion frozen;
         private readonly double executedUntil;
@@ -24,7 +25,10 @@ namespace ThreeC.CharacterBehavior
             this.input = Held(input);
             this.provider = provider;
             this.frozen = frozen;
-            ordinaryVelocity = behavior.MoveApproved
+            // 禁行释放后需要重新准入；只获准继续的旧许可在第一次禁行时耗尽。
+            permitUntil = !result.AttackMovement.HasRestriction || result.CanResumeOrdinaryMovement ? double.PositiveInfinity
+                : result.MoveApproved ? result.AttackMovement.FirstBlockAtOrAfter(time) : time;
+            ordinaryVelocity = result.MoveApproved || result.CanResumeOrdinaryMovement
                 ? CharacterMoveBehavior.TargetVelocity(this.input, settings, behavior.OrdinarySpeedLimit) : Vector2.zero;
         }
 
@@ -70,42 +74,47 @@ namespace ThreeC.CharacterBehavior
             if (!(limit > start) || double.IsInfinity(start) || double.IsInfinity(limit))
                 throw new ArgumentException("运动采样区间必须具有有限的正时长。");
             bool executed = isExecutedInterval && start < executedUntil;
-            double end = executed ? Math.Min(limit, executedUntil) : limit;
+            double end = executed ? Math.Min(limit, executedUntil) : behavior.AttackMovement.LimitEnd(start, limit);
+            end = behavior.ForwardMotion.LimitEnd(start, end);
 
             CharacterMotionSample sample = default;
             if (frozen != null)
             {
                 double localStart = start - Time;
-                end = ResolveFrozenEnd(frozen, start, limit, localStart, out double localEnd);
+                end = ResolveFrozenEnd(frozen, start, end, localStart, out double localEnd);
                 sample = frozen.Sample(localStart, localEnd);
             }
             float dt = (float)(end - start);
             if (!(dt > 0f) || float.IsInfinity(dt))
                 throw new InvalidOperationException($"行为 {provider} 的运动区间 {start:R} 到 {end:R} 超出马达可执行的步长范围。");
-            if (executed) return SampleExecuted(start, end);
+            CharacterMotionContribution additional = default;
+            behavior.ForwardMotion.Accumulate(start, end, ref additional);
+            if (executed) return SampleExecuted(start, end, additional);
 
             var action = sample.Motion;
+            bool stopped = behavior.AttackMovement.BlocksAt(start);
             float ordinary = frozen == null ? dt : Mathf.Min(dt, action.OrdinaryMovementSeconds);
+            if (stopped || (behavior.AttackMovement.HasRestriction && start >= permitUntil)) ordinary = 0f;
             bool move = ordinary > 0f && ordinaryVelocity != Vector2.zero;
             CharacterBehaviorId source = action.ControlsDisplacement || (!move && action.Displacement != Vector2.zero)
                 ? provider : move ? CharacterBehaviorId.Move : CharacterBehaviorId.None;
             var frame = behavior.WithMotion(action.Displacement + ordinaryVelocity * ordinary, action.Displacement,
-                action.Motion, source, ordinary, move, false);
+                action.Motion, source, ordinary, move, false, stopped, additional);
             var token = sample.StartInstance.HasValue ? new MotionStartToken(provider, sample.StartInstance.Value) : default;
             return new CharacterMotionSlice(start, end, frame, input, token);
         }
 
-        // 旧行为的位移、转角和普通移动时间沿用已执行总量的比例分配。
-        private CharacterMotionSlice SampleExecuted(double start, double end)
+        // 按比例分配旧行为总量，附加曲线仍按该子区间的实际起止进度积分。
+        private CharacterMotionSlice SampleExecuted(double start, double end, CharacterMotionContribution additional)
         {
             if (start < Time || end > executedUntil)
                 throw new InvalidOperationException("旧行为的总量只能用于已执行的运动区间。");
             float fraction = (float)((end - start) / (executedUntil - Time));
             var motion = behavior.ActionMotion;
             motion.MaxTurn *= fraction;
-            var frame = behavior.WithMotion(behavior.Displacement * fraction, behavior.ActionDisplacement * fraction,
-                motion, behavior.DisplacementProvider, behavior.OrdinaryMovementSeconds * fraction, behavior.MoveApproved,
-                behavior.ActionMotionStarted && start == Time);
+            var frame = behavior.WithMotion(behavior.BaseDisplacement * fraction, behavior.BaseActionDisplacement * fraction,
+                motion, behavior.BaseProvider, behavior.OrdinaryMovementSeconds * fraction, behavior.MoveApproved,
+                behavior.ActionMotionStarted && start == Time, additional: additional);
             return new CharacterMotionSlice(start, end, frame, input);
         }
 

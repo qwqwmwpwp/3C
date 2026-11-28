@@ -38,12 +38,19 @@ namespace ThreeC.CharacterBehavior
         public float Obstruction { get; }
         public bool IsBlocked => Obstruction >= 0.5f && (CollisionFlags & UnityEngine.CollisionFlags.Sides) != 0;
         public CollisionFlags CollisionFlags { get; }
+        public bool ExternallyControlled { get; } // 该固定步的实测运动含外力或外部接管。
         public CharacterGroundTrajectory Trajectory { get; }
+        public AnimationMotionPath Path { get; }
+        internal Vector3? OrientationVelocity { get; }
+        private readonly bool suppressStride;
 
         // 以原始位移求世界三维运动，另按既有平面规则形成地面步态所需观测。
         internal CharacterAnimationMotion(in CharacterAnimationMovement frame, in CharacterGroundTrajectory trajectory,
             Vector3 previousVelocity = default, float velocitySampleInterval = 0f)
         {
+            Path = default;
+            OrientationVelocity = null;
+            suppressStride = frame.SuppressForecastProjection;
             RetainedStrideSpeed = null;
             IsValid = frame.FrameNumber > 0 && frame.DeltaTime > 0.000001f;
             FrameNumber = frame.FrameNumber;
@@ -56,7 +63,7 @@ namespace ThreeC.CharacterBehavior
                 (WorldExpectedVelocity.sqrMagnitude > 0.000001f ? WorldExpectedVelocity.normalized : WorldFacing);
             ActualVelocity = Vector3.ProjectOnPlane(frame.ActualDisplacement, Vector3.up) * inverseTime;
             ExpectedVelocity = Vector3.ProjectOnPlane(frame.ExpectedDisplacement, Vector3.up) * inverseTime;
-            HasAcceleration = IsValid && velocitySampleInterval > 0f;
+            HasAcceleration = IsValid && !frame.ExternallyControlled && velocitySampleInterval > 0f;
             WorldAcceleration = HasAcceleration ? (WorldVelocity - previousVelocity) / velocitySampleInterval : default;
             PreviousActualVelocity = HasAcceleration ? Vector3.ProjectOnPlane(previousVelocity, Vector3.up) : default;
             ActualAcceleration = HasAcceleration ? (ActualVelocity - PreviousActualVelocity) / velocitySampleInterval : default;
@@ -75,22 +82,47 @@ namespace ThreeC.CharacterBehavior
             Obstruction = expectedSpeed > 0.000001f
                 ? 1f - Mathf.Clamp01(Vector3.Dot(ActualVelocity, ExpectedVelocity / expectedSpeed) / expectedSpeed) : 0f;
             CollisionFlags = frame.Contacts;
+            ExternallyControlled = frame.ExternallyControlled;
             Trajectory = trajectory;
         }
 
-        // 保留步号、速度和受阻事实，只替换本次表现采样的轨迹。
-        internal CharacterAnimationMotion(in CharacterAnimationMotion source, in CharacterGroundTrajectory trajectory)
+        // 封存各表现能力独立使用的前瞻量，播放图求值期间只读取已经采集的速度。
+        internal CharacterAnimationMotion WithPath(in AnimationMotionPath path, bool sampleStride = true, float orientationSeconds = 0f)
+        {
+            var stride = Trajectory;
+            Vector3? orientation = null;
+            bool readStride = sampleStride && !suppressStride;
+            var origin = default(AnimationTrajectorySample);
+            bool controlled = IsValid && !ExternallyControlled && !path.FutureInvalid && (readStride || orientationSeconds > 0f) &&
+                path.TrySample(0f, out origin) && !origin.ExternallyControlled;
+            if (controlled && readStride && path.TrySample(CharacterGroundTrajectory.LookAheadSeconds, out var next) &&
+                !next.ExternallyControlled)
+                stride = stride.WithVelocity(next.Velocity);
+            else if (stride.IsValid && (path.FutureInvalid || readStride && path.HasFutureSource))
+                stride = stride.WithVelocity(ActualVelocity);
+            if (controlled && orientationSeconds > 0f && !IsBlocked &&
+                path.TrySample(orientationSeconds, out var visual) && !visual.ExternallyControlled)
+                orientation = Vector3.ProjectOnPlane(visual.Position - origin.Position, Vector3.up) / orientationSeconds;
+            return new CharacterAnimationMotion(this, stride, path, orientation);
+        }
+
+        // 保留固定步事实，只替换冻结路径和本次采集的步频、朝向观测。
+        private CharacterAnimationMotion(in CharacterAnimationMotion source, in CharacterGroundTrajectory trajectory,
+            in AnimationMotionPath path, Vector3? orientationVelocity)
         {
             this = source;
             Trajectory = trajectory;
+            Path = path;
+            OrientationVelocity = orientationVelocity;
         }
 
-        // 清除差分采样，只保留最近可信步频及对应固定步的表现轨迹。
+        // 在连续性边界保留上次可信步频，丢弃旧代次的轨迹与速度差分。
         internal CharacterAnimationMotion(float? retainedSpeed, in CharacterGroundTrajectory trajectory)
         {
             this = default;
             RetainedStrideSpeed = retainedSpeed;
             Trajectory = trajectory;
+            Path = default(AnimationMotionPath).WithoutFuture();
         }
     }
 
@@ -103,8 +135,10 @@ namespace ThreeC.CharacterBehavior
         private CharacterAnimationMotion motion;
         private float previousStepDuration;
         private readonly Transform owner;
-        internal ICharacterDetailedPose Detail { get; set; }
+        private AnimationMotionHistory history;
+        private int sampleRevision;
         private Vector3 lastPosition;
+        private Vector3? pendingTransformJump; // 显式步末位姿已报告跳跃，等待同一步的宿主 Transform 到达。
         private bool discardNextStep, jumpAwaitingCommit;
 
         // 记录角色位置来源，并按配置初始化瞬移阈值。
@@ -117,14 +151,15 @@ namespace ThreeC.CharacterBehavior
         // 显式装配时更新瞬移门槛并保留最近一次物理观测。
         internal void ConfigureTeleport(float distance) => teleportDistanceSquared = distance > 0f ? distance * distance : 0f;
 
-        // 重建时恢复同代次最近固定步的地面投影或外部轨迹，下一步开始采样速度。
+        // 重建时保留同代次最新的制动事实，下一真实固定步重新建立轨迹和速度历史。
         public void Reset(CharacterAnimationMovement latestFrame, int currentSimulationVersion)
         {
-            lastFrameNumber = latestFrame.FrameNumber; // 重建后从下一次提交开始取速度。
+            sampleRevision++;
+            lastFrameNumber = latestFrame.FrameNumber;
             simulationVersion = currentSimulationVersion;
             ClearSamples();
             if (latestFrame.FrameNumber > 0 && latestFrame.SimulationVersion == currentSimulationVersion)
-                motion = new CharacterAnimationMotion(null, StepTrajectory(latestFrame));
+                motion = new CharacterAnimationMotion(null, latestFrame.Trajectory);
             lastPosition = owner.position;
             discardNextStep = jumpAwaitingCommit = false;
         }
@@ -132,31 +167,40 @@ namespace ThreeC.CharacterBehavior
         // 显式瞬移时舍弃当前及下一步的速度差分，并等待新的固定步位置。
         public void InvalidatePosition()
         {
+            sampleRevision++;
+            pendingTransformJump = null;
             lastPosition = owner.position;
             DropMotion(motion.Trajectory);
             discardNextStep = true; // 外部可显式通知小于自动检测距离的瞬移。
             jumpAwaitingCommit = true;
         }
 
-        // 瞬移打断速度差分，同时维持指定固定步的独立表现轨迹。
+        // 瞬移打断轨迹和速度差分，保留步频及制动表现。
         private void DropMotion(in CharacterGroundTrajectory trajectory)
         {
+            history = default;
             motion = new CharacterAnimationMotion(motion.IsValid ? motion.ActualSpeed : motion.RetainedStrideSpeed, trajectory);
             previousStepDuration = 0f;
         }
 
+        // 清除用于固定步速度差分的上一份样本。
         private void ClearSamples()
         {
+            history = default;
             motion = default;
             previousStepDuration = 0f;
+            pendingTransformJump = null;
         }
 
-        // 对每个新固定步取一次地面投影或外部轨迹，并按连续性更新速度采样。
+        // 每次检查宿主位置，只有新固定步才采集显式世界位姿、轨迹和速度。
         public bool Receive(CharacterAnimationMovement frame, int currentSimulationVersion, bool simulating, out bool resetPose)
         {
+            int revision = ++sampleRevision;
             SynchronizeVersion(currentSimulationVersion);
             Vector3 position = owner.position;
-            resetPose = teleportDistanceSquared > 0f && (position - lastPosition).sqrMagnitude > teleportDistanceSquared;
+            bool transformJump = teleportDistanceSquared > 0f && (position - lastPosition).sqrMagnitude > teleportDistanceSquared;
+            resetPose = transformJump && (!pendingTransformJump.HasValue || pendingTransformJump.Value != position);
+            if (transformJump) pendingTransformJump = null;
             lastPosition = position;
             if (!simulating || frame.SimulationVersion != simulationVersion)
             {
@@ -173,21 +217,57 @@ namespace ThreeC.CharacterBehavior
                 return false;
             }
 
-            bool jumped = teleportDistanceSquared > 0f && frame.ActualDisplacement.sqrMagnitude > teleportDistanceSquared;
+            bool jumped = teleportDistanceSquared > 0f && (frame.ActualDisplacement.sqrMagnitude > teleportDistanceSquared ||
+                history.Available && frame.WorldPose.HasValue &&
+                (frame.WorldPose.Value.position - history.Latest.Sample.Position).sqrMagnitude > teleportDistanceSquared);
+            // 显式位姿先于模型变换抵达时，后者跟到同一位置不会再撤一次预测。
+            pendingTransformJump = jumped && !jumpAwaitingCommit && frame.WorldPose.HasValue &&
+                (position - frame.WorldPose.Value.position).sqrMagnitude > teleportDistanceSquared ? frame.WorldPose.Value.position : (Vector3?)null;
             bool consecutive = frame.FrameNumber == lastFrameNumber + 1;
+            bool gap = lastFrameNumber != 0 && (!consecutive || history.Available && frame.SettledTime <= history.Latest.Time);
+            if (gap)
+            {
+                history = default;
+                previousStepDuration = 0f;
+            }
             lastFrameNumber = frame.FrameNumber;
-            var trajectory = StepTrajectory(frame);
             bool skip = resetPose || jumped || discardNextStep;
-            resetPose |= jumped && !jumpAwaitingCommit;
+            resetPose |= gap || jumped && !jumpAwaitingCommit;
             discardNextStep = jumpAwaitingCommit = false;
             if (skip)
             {
-                DropMotion(trajectory);
+                DropMotion(frame.Trajectory);
                 return frame.FrameNumber > 0; // 继续交付本步行为边沿，位移交给下一次正常采样。
             }
             float interval = consecutive && previousStepDuration > 0f ? (previousStepDuration + frame.DeltaTime) * 0.5f : 0f;
-            motion = frame.FrameNumber > 0 ? new CharacterAnimationMotion(frame, trajectory, motion.WorldVelocity, interval) : default;
-            previousStepDuration = motion.IsValid ? frame.DeltaTime : 0f;
+            var settled = new CharacterAnimationMotion(frame, frame.Trajectory, motion.WorldVelocity, interval);
+            if (!settled.IsValid)
+            {
+                ClearSamples();
+                return false;
+            }
+            Vector3 up = owner.up;
+            if (Vector3.Cross(settled.WorldFacing, up).sqrMagnitude < 0.000001f) up = owner.right;
+            var sample = new AnimationTrajectorySample
+            {
+                Position = frame.WorldPose?.position ?? position,
+                Velocity = frame.SolvedVelocity ?? settled.WorldVelocity,
+                Rotation = frame.WorldPose.HasValue ? Quaternion.Normalize(frame.WorldPose.Value.rotation) : Quaternion.LookRotation(settled.WorldFacing, up),
+                Gait = frame.Gait,
+                ExternallyControlled = frame.ExternallyControlled,
+                AnticipatesMovementReturn = frame.AnticipatesMovementReturn,
+                IsLocomotion = !frame.ExternallyControlled && frame.MoveApproved && frame.Context.MotionSource != AnimationMotionSource.Override
+            };
+            history = history.Append(new AnimationMotionKey(frame.SettledTime, sample));
+            var path = new AnimationMotionPath(history, frame);
+            var next = settled.WithPath(path);
+            if (sampleRevision != revision)
+            {
+                resetPose = false;
+                return false;
+            }
+            motion = next;
+            previousStepDuration = motion.ExternallyControlled ? 0f : frame.DeltaTime;
             return motion.IsValid;
         }
 
@@ -195,16 +275,11 @@ namespace ThreeC.CharacterBehavior
         public CharacterAnimationMotion Read(CharacterAnimationMovement latestFrame,
             int currentSimulationVersion, bool simulating)
         {
-            SynchronizeVersion(currentSimulationVersion);
-            if (!simulating || latestFrame.SimulationVersion != simulationVersion)
-                ClearSamples();
-            return latestFrame.FrameNumber == lastFrameNumber ? motion : default;
+            return simulating && currentSimulationVersion == simulationVersion && latestFrame.SimulationVersion == simulationVersion &&
+                latestFrame.FrameNumber == lastFrameNumber ? motion : default;
         }
 
-        // 从同一已提交固定步取出内置驱动的地面投影或外部驱动附带的轨迹。
-        private CharacterGroundTrajectory StepTrajectory(in CharacterAnimationMovement frame) =>
-            Detail?.StepTrajectory(frame) ?? frame.Trajectory;
-
+        // 切换模拟代次时清除所有有界历史和上一速度样本。
         private void SynchronizeVersion(int currentSimulationVersion)
         {
             if (simulationVersion == currentSimulationVersion)

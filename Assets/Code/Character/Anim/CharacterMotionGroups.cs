@@ -13,6 +13,8 @@ namespace ThreeC.CharacterBehavior
         private void OnValidate() => GroundSearchLibraries.InvalidateBindings();
 #endif
         [SerializeField, InspectorName("特征布局")] internal GroundFeatureSchema Schema;
+        [SerializeField, InspectorName("额外发布曲线"), Tooltip("填写本库的动作或 IK 模块会读取的额外曲线名。双脚许可与接触曲线默认发布。")]
+        internal string[] AdditionalPlaybackCurves;
         [SerializeField, InspectorName("身体分层")] internal CharacterClipLayer[] Layers;
         [SerializeField, InspectorName("直接播放的基础动作")] internal CharacterClipState[] Bindings;
         [SerializeField, InspectorName("地面动作组")] internal GroundAnimationGroup[] Groups;

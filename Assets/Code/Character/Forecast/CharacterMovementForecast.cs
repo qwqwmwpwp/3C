@@ -27,16 +27,16 @@ namespace ThreeC.CharacterBehavior
         public readonly Quaternion Rotation;
         public readonly CharacterBehaviorId Behaviors;
         public readonly int AttackStateId;
-#pragma warning disable CS0618 // 旧预测属性仍以历史枚举类型公开。
-        [Obsolete("请使用 AttackStateId。")]
-        public CharacterAttackMove Attack => (CharacterAttackMove)AttackStateId;
-#pragma warning restore CS0618
         public readonly CharacterBehaviorPhase AttackPhase;
         public readonly float AttackProgress;
         private readonly CharacterPlaybackClock playback;
         private readonly double sampleTime;
+        private readonly double? moveReleaseEnd;
+
+        // 预测预览按同一招式的移动交还终点选择仍可见的攻击素材。
         internal bool HasAttackPose => (Behaviors & CharacterBehaviorId.Attack) != 0 && !ExternallyControlled &&
-            playback.Valid && sampleTime >= playback.Start && sampleTime < playback.End;
+            playback.Valid && sampleTime >= playback.Start && sampleTime < playback.End &&
+            (!moveReleaseEnd.HasValue || sampleTime < moveReleaseEnd.Value);
         internal float AttackClipPhase => playback.Sample(sampleTime).Phase;
         public readonly long AttackInstance;
         internal readonly int BufferedStateId;
@@ -62,6 +62,8 @@ namespace ThreeC.CharacterBehavior
             AttackPhase = behavior.Attack.Phase;
             AttackProgress = behavior.Attack.Progress;
             sampleTime = time;
+            moveReleaseEnd = behavior.Attack.RecoveryMoveAt is double at
+                ? behavior.Attack.Presentation.MoveReleaseEnd(behavior.Attack.StartedAt, at) : (double?)null;
             playback = behavior.Attack.Presentation.Schedule(behavior.Attack.StartedAt);
             AttackInstance = behavior.Attack.InstanceId;
             BufferedStateId = behavior.Attack.BufferedStateId;
@@ -79,19 +81,28 @@ namespace ThreeC.CharacterBehavior
         private CharacterForecastSample(in CharacterForecastSample a, in CharacterForecastSample b, float fraction, float stepSeconds)
         {
             this = a;
+            ExternallyControlled = a.ExternallyControlled || b.ExternallyControlled;
             Position = Vector3.Lerp(a.Position, b.Position, fraction);
             Velocity = Vector3.Lerp(a.Velocity, b.Velocity, fraction);
             Rotation = Quaternion.Slerp(a.Rotation, b.Rotation, fraction);
             sampleTime = a.sampleTime + (double)stepSeconds * fraction;
             if (a.AttackStateId == b.AttackStateId && a.AttackInstance == b.AttackInstance)
+            {
+                moveReleaseEnd = a.moveReleaseEnd ?? b.moveReleaseEnd;
                 AttackProgress = Mathf.Lerp(a.AttackProgress, b.AttackProgress, fraction);
+            }
         }
 
         // 按已发布的采样步长生成两个预测点之间的观测。
         internal static CharacterForecastSample Between(in CharacterForecastSample a, in CharacterForecastSample b, float t, float stepSeconds)
-            => new CharacterForecastSample(a, b, t, stepSeconds);
+        {
+            if (t <= 0f) return a;
+            if (t >= 1f) return b;
+            return new CharacterForecastSample(a, b, t, stepSeconds);
+        }
     }
 
+    // 记录运行时移动预测需要更新的原因。
     internal enum ForecastRefreshReason
     {
         None,
@@ -113,11 +124,12 @@ namespace ThreeC.CharacterBehavior
         ExternalState,
         AttackPressed,
         DashPressed,
-        RehearsalInput,
     }
 
+    // 提供预测刷新原因的诊断文案。
     internal static class ForecastRefreshLabels
     {
+        // 将预测刷新原因转换为可显示的说明。
         internal static string Label(this ForecastRefreshReason reason) => reason switch
         {
             ForecastRefreshReason.Knockback => "受击接管",
@@ -138,7 +150,6 @@ namespace ThreeC.CharacterBehavior
             ForecastRefreshReason.ExternalState => "外部状态变化",
             ForecastRefreshReason.AttackPressed => "攻击按下",
             ForecastRefreshReason.DashPressed => "短突进按下",
-            ForecastRefreshReason.RehearsalInput => "预演输入变化",
             _ => null
         };
     }
@@ -152,6 +163,7 @@ namespace ThreeC.CharacterBehavior
         private int count;
         private float step;
         public long Version { get; private set; }
+        internal long InvalidationVersion { get; private set; }
         public long SourceStep { get; private set; }
         public double SourcePhysicsTime { get; private set; }
         public long SourceFrameVersion { get; private set; }
@@ -174,7 +186,11 @@ namespace ThreeC.CharacterBehavior
         // 运动交接先清除全部可读取样本，内置动画完成清理后再发公开通知。
         internal void ClearSamples()
         {
-            if (count > 0) Version++;
+            if (count > 0)
+            {
+                Version++;
+                InvalidationVersion++;
+            }
             count = 0;
             EnvironmentLimited = false;
         }
@@ -198,6 +214,8 @@ namespace ThreeC.CharacterBehavior
 
         internal void Publish(CharacterMovementForecast completed)
         {
+            if (Available && completed.EnvironmentLimited && completed.StartTime + completed.ValidSeconds < StartTime + ValidSeconds)
+                InvalidationVersion++;
             long next = Version + 1;
             CopyPublishedFrom(completed);
             Version = next;
@@ -235,7 +253,7 @@ namespace ThreeC.CharacterBehavior
                 var candidate = samples[i];
                 ahead = (float)(StartTime - now + i * (double)step);
                 if (ahead > Horizon) break;
-                if (candidate.MoveApproved && (candidate.Behaviors & CharacterBehaviorId.Dash) == 0)
+                if (!candidate.ExternallyControlled && candidate.MoveApproved && (candidate.Behaviors & CharacterBehaviorId.Dash) == 0)
                 {
                     next = candidate;
                     ahead = Mathf.Max(0f, ahead);

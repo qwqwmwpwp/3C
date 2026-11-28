@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using UnityEditor;
 using UnityEngine;
@@ -9,7 +10,7 @@ namespace ThreeC.CharacterBehavior
     // 根据基础动画数据组构建唯一的播放库和地面匹配样本。
     internal static class CharacterMotionGroupBaker
     {
-        private const string SampleVersion = "group/4"; // 增加相对模型根的骨盆采样。
+        private const string SampleVersion = "group/4"; // 标记双脚接触与轨迹采样的配方版本。
         private const int LowerBodyLayer = 0;
 
         // 保存完整的烘焙结果，供一次性应用。
@@ -38,10 +39,10 @@ namespace ThreeC.CharacterBehavior
                 db.Format = CharacterMotionDatabase.CurrentFormat;
             }
 
-            // 在发布成功后报告需要视觉复核的轨道。
+            // 在发布成功后报告缺失的游戏曲线及需要视觉复核的轨道。
             public void ReportQuality(CharacterMotionDatabase db)
             {
-                if (warnings.Count != 0) Debug.LogWarning($"{db.name}：地面轨道质量提示\n" + string.Join("\n", warnings), db);
+                if (warnings.Count != 0) Debug.LogWarning($"{db.name}：动作库烘焙提示\n" + string.Join("\n", warnings), db);
             }
         }
 
@@ -155,15 +156,15 @@ namespace ThreeC.CharacterBehavior
                     throw new InvalidOperationException($"第 {i + 1} 层的默认状态 {path} 需要绑定在本层。");
             }
             playback.States = orderedStates.ToArray();
-            var curves = new List<CharacterClipCurves>(sources.Count);
-            foreach (var source in sources.Values) curves.Add(source.Curves);
-            playback.Clips = curves.ToArray();
+            var warnings = new List<string>();
+            playback.Clips = CharacterClipLibraryBaker.PublishCurves(db.Groups, sources.Values.Select(source => source.Curves), warnings.Add);
 
             var previous = IndexPrevious(db, changedOnly);
-            var warnings = new List<string>();
             int resampled = Sample(db.Avatar, recipes, previous, warnings, layout);
             var tracks = new CharacterMotionTrack[recipes.Count];
             for (int i = 0; i < tracks.Length; i++) tracks[i] = recipes[i].Track;
+            var bakedLayout = new GroundFeatureLayout(db.Groups.Schema, tracks);
+            if (!bakedLayout.Active) throw new InvalidOperationException(bakedLayout.Status);
             return new Result(playback, tracks, resampled, warnings);
         }
 
@@ -209,7 +210,7 @@ namespace ThreeC.CharacterBehavior
         private static GroundFeatureLayout BakeLayout(CharacterMotionDatabase db)
         {
             var layout = new GroundFeatureLayout(db.Groups.Schema);
-            if (db.Groups.Schema && !layout.Active) throw new InvalidOperationException(layout.Status);
+            if (!layout.Active) throw new InvalidOperationException(layout.Status);
             return layout;
         }
 
@@ -221,9 +222,9 @@ namespace ThreeC.CharacterBehavior
             var recipe = ReadRecipe(group, variant, new Dictionary<AnimationClip, SourceClip>(), FingerprintOf(db.Avatar) + layout.Fingerprint, group.Name);
             var warnings = new List<string>();
             var frames = CharacterMotionPoseSampler.Sample(stage.Animator, recipe.Track, recipe.Blend,
-                recipe.FirstCurves, recipe.SecondCurves, warnings, true, layout);
+                recipe.FirstCurves, recipe.SecondCurves, warnings, layout, capturePreview: true);
             CharacterMotionTrackAudit.ValidateSamples(recipe.Track);
-            AddQualityWarnings(recipe, warnings);
+            AddQualityWarnings(recipe, layout, warnings);
             return new CharacterMotionPreviewData(recipe.Track, recipe.Blend, frames, warnings);
         }
 
@@ -363,7 +364,8 @@ namespace ThreeC.CharacterBehavior
             {
                 var track = recipe.Track;
                 if (previous.TryGetValue(track.States[0], out var old) && old.SampleSourceHash == track.SampleSourceHash &&
-                    (!layout.Active || old.FeatureFingerprint == layout.Fingerprint && old.FeatureValues?.Length == (long)old.Poses.Length * layout.Channels.Length))
+                    old.FeatureFingerprint == layout.Fingerprint &&
+                    old.FeatureValues?.Length == (long)old.Poses.Length * layout.Channels.Length)
                 {
                     track.Poses = old.Poses;
                     track.RootPath = old.RootPath;
@@ -393,16 +395,17 @@ namespace ThreeC.CharacterBehavior
                 try { CharacterMotionTrackAudit.ValidateSamples(recipe.Track); }
                 catch (InvalidOperationException error) { throw new InvalidOperationException($"{recipe.Track.States[0]}：{error.Message}", error); }
                 var feedback = new List<string>();
-                AddQualityWarnings(recipe, feedback);
+                AddQualityWarnings(recipe, layout, feedback);
                 foreach (string warning in feedback) warnings.Add($"{recipe.Track.States[0]}：{warning}");
             }
             return pending.Count;
         }
 
         // 汇总一条轨道的姿势、时序和双源接触质量提示。
-        private static void AddQualityWarnings(TrackRecipe recipe, List<string> warnings)
+        private static void AddQualityWarnings(TrackRecipe recipe, GroundFeatureLayout layout, List<string> warnings)
         {
             CharacterMotionTrackAudit.AddQualityWarnings(recipe.Track, warnings);
+            CharacterMotionTrackAudit.AddPathWarnings(recipe.Track, layout.PathChannels, warnings);
             CharacterMotionTrackAudit.AddMixedContactWarnings(recipe.Track, recipe.Blend, recipe.FirstCurves, recipe.SecondCurves, warnings);
         }
 

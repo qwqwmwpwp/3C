@@ -17,12 +17,12 @@ namespace ThreeC.CharacterBehavior
         // 从同一次物理求解捕获时钟、观测、马达状态和起步游标。
         internal CharacterForecastOrigin(double time, long stepNumber, in CharacterMotorObservation actual,
             in CharacterBehaviorFrameResult solvedBehavior, CharacterMoveGait gait, in CharacterMotorStep motor,
-            MotionStartToken startCursor = default)
+            MotionStartToken startCursor = default, bool containsExternalMotion = false)
         {
             Time = time;
             Number = stepNumber;
             StartCursor = startCursor;
-            Pose = new CharacterForecastSample(actual.Position, actual.Velocity, actual.Rotation, solvedBehavior, actual.Contacts, gait, time);
+            Pose = new CharacterForecastSample(actual.Position, actual.Velocity, actual.Rotation, solvedBehavior, actual.Contacts, gait, time, containsExternalMotion);
             Motor = motor;
             Ground = actual.Ground;
             Steep = actual.Steep;
@@ -78,17 +78,6 @@ namespace ThreeC.CharacterBehavior
         internal readonly CharacterMotionSlice[] Pending;
         internal readonly CharacterMovementSettings Movement;
         internal readonly CharacterDriveParameters Drive;
-
-        // 编辑器预演从给定角色配置直接取得一份完整快照。
-        internal CharacterForecastFrame(int generation, double time, in CharacterForecastOrigin origin,
-            in CharacterBehaviorFrameResult behavior, in CharacterInputSnapshot held, CharacterRigidbodyBlackboard commands,
-            float fixedDelta, in CharacterRuntimeConfiguration config, in CharacterDriveParameters drive)
-        {
-            var movement = config.ReadMovement();
-            var observation = new CharacterForecastObservation(generation, time, origin, behavior, held,
-                fixedDelta, config, movement, drive);
-            this = new CharacterForecastFrame(observation, commands, movement, drive);
-        }
 
         // 仅完整调度读取待执行切片并复制数值配置，以同一次读取建立任务的私有数据。
         internal CharacterForecastFrame(in CharacterForecastObservation observation, CharacterRigidbodyBlackboard commands,

@@ -60,8 +60,6 @@ namespace ThreeC.CharacterBehavior
         private readonly CharacterStaminaBlackboard stamina = new CharacterStaminaBlackboard();
         private readonly CharacterDashBehavior dash;
         internal bool IsPrediction;
-        internal float StaminaRemaining => stamina.Remaining;
-        internal float DashCooldownRemaining => dash.Cooldown;
 
         // 绑定本流程实际执行的冲刺实例。
         internal CharacterBehaviorRuntimeState(CharacterDashBehavior dash) => this.dash = dash;
@@ -74,19 +72,19 @@ namespace ThreeC.CharacterBehavior
 
         // 读取本次申请和实际执行所需的状态快照。
         internal CharacterBehaviorContext CreateContext(CharacterInputSnapshot input, Vector2 facing, float seconds,
-            CharacterMovementSettings settings, double simulationTime, Vector2 groundVelocity, bool separateBoundaries = false) =>
-            new CharacterBehaviorContext(input, facing, seconds, settings, stamina.Read(settings), dash.Cooldown,
-                simulationTime, groundVelocity, separateBoundaries, IsPrediction);
+            CharacterMovementSettings settings, double simulationTime, Vector2 groundVelocity) =>
+            new CharacterBehaviorContext(input, facing, seconds, settings, stamina.Read(settings),
+                simulationTime, groundVelocity, IsPrediction);
 
         // 提交获准请求并刷新后续申请读取的上下文。
         internal CharacterBehaviorContext CommitStart(CharacterBehaviorStart request, CharacterBehaviorContext context)
         {
             stamina.Spend(request);
             return CreateContext(context.Input, context.Facing, context.DeltaTime,
-                context.Settings, context.SimulationTime, context.GroundVelocity, context.SeparateBoundaries);
+                context.Settings, context.SimulationTime, context.GroundVelocity);
         }
 
-        // 将保留的资源值和冲刺状态填入兼容的帧输出。
+        // 将当前体力、冲刺冷却和朝向发布到行为帧。
         internal void ReadOutcome(in CharacterBehaviorContext context, ref CharacterBehaviorStep step)
         {
             step.StaminaRemaining = context.StaminaRemaining;

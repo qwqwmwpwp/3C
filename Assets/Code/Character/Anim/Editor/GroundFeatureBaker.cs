@@ -27,7 +27,6 @@ namespace ThreeC.CharacterBehavior
             for (int i = 0; i < count; i++)
             {
                 var c = layout.Channels[i];
-                if (c.Path) continue;
                 bones[i] = animator.GetBoneTransform(c.Bone);
                 references[i] = c.Space == GroundFeatureSpace.Model ? model : animator.GetBoneTransform(c.Reference);
                 if (!bones[i] || !references[i]) track.FeatureMask &= ~(1u << i);
@@ -40,7 +39,7 @@ namespace ThreeC.CharacterBehavior
             for (int i = 0; i < bones.Length; i++)
             {
                 var c = layout.Channels[i];
-                if (c.Path || (track.FeatureMask & (1u << i)) == 0) continue;
+                if ((track.FeatureMask & (1u << i)) == 0) continue;
                 Quaternion basis = c.Space == GroundFeatureSpace.Bone ? references[i].rotation : model.rotation;
                 var value = c.Value(bones[i].position, bones[i].rotation, references[i].position, basis);
                 if (!(value.sqrMagnitude < float.PositiveInfinity)) track.FeatureMask &= ~(1u << i);

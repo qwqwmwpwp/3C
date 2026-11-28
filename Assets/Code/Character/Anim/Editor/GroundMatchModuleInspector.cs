@@ -28,7 +28,7 @@ namespace ThreeC.CharacterBehavior
             var libraries = new GroundSearchLibraries(library, config.GroundBindings, snapshotSamples: false);
             if (libraries.BindingIssue != null) EditorGUILayout.HelpBox(libraries.BindingIssue, MessageType.Error);
             foreach (string issue in libraries.GroupBindingIssues()) EditorGUILayout.HelpBox(issue, MessageType.Warning);
-            bool usable = false, compatibilityWeights = false, legacyPelvis = false;
+            bool usable = false;
             if (!configured)
                 EditorGUILayout.HelpBox("当前使用常规步态规则，匹配评分未启用。", MessageType.Info);
             if (playbackIssue != null)
@@ -36,10 +36,7 @@ namespace ThreeC.CharacterBehavior
             for (int i = 0; i < libraries.Databases.Length; i++)
             {
                 var layout = libraries.Layouts[i];
-                bool valid = libraries.TrackCounts[i] > 0;
-                usable |= valid;
-                compatibilityWeights |= valid && !layout.Active;
-                legacyPelvis |= valid && !layout.Active && layout.LegacyPelvis;
+                usable |= libraries.TrackCounts[i] > 0;
                 DrawLibrary(libraries.Databases[i], libraries.Names[i], libraries.Issues[i], layout, libraries.TrackCounts[i],
                     configured && playbackIssue == null);
             }
@@ -50,25 +47,8 @@ namespace ThreeC.CharacterBehavior
                 EditorGUILayout.HelpBox(issue, MessageType.Info);
             foreach (string issue in CharacterSearchLibraryAudit.RuleIssues(match.candidates, libraries))
                 EditorGUILayout.HelpBox(issue, MessageType.Warning);
-            var costs = module.FindProperty("costs");
-            costs.isExpanded = EditorGUILayout.Foldout(costs.isExpanded, "编辑共享模块的评分参数", true);
-            if (!costs.isExpanded) return;
-            using (new EditorGUI.IndentLevelScope())
             using (new EditorGUI.DisabledScope(!configured || !usable || playbackIssue != null))
-            {
-                var property = costs.Copy();
-                var end = costs.GetEndProperty();
-                for (bool enter = true; property.NextVisible(enter) && !SerializedProperty.EqualContents(property, end); enter = false)
-                {
-                    if (property.hasVisibleChildren) DrawUse(property, compatibilityWeights);
-                    else
-                    {
-                        bool disabled = !compatibilityWeights && property.name != "ContactScale" && property.name != "PaceScale" ||
-                            property.name == "PelvisWeight" && !legacyPelvis;
-                        using (new EditorGUI.DisabledScope(disabled)) EditorGUILayout.PropertyField(property);
-                    }
-                }
-            }
+                EditorGUILayout.PropertyField(module.FindProperty("costs"), new GUIContent("共享模块的接触、步频与刹停距离参数"), true);
             module.ApplyModifiedProperties();
         }
 
@@ -94,10 +74,8 @@ namespace ThreeC.CharacterBehavior
                     if (GUILayout.Button("定位", GUILayout.ExpandWidth(false))) EditorGUIUtility.PingObject(schema);
                 }
             }
-            EditorGUILayout.HelpBox($"{trackCount} 条可播放轨道 · {layout.Status}" + (layout.Active
-                ? "。通道使用布局的权重和尺度，接触与步频沿用模块中的用途权重和尺度。"
-                : "。使用模块中的兼容脚姿、轨迹和用途权重。"), schema && !layout.Active ? MessageType.Warning : MessageType.Info);
-            if (layout.Active) DrawChannels(layout, scoringEnabled);
+            EditorGUILayout.HelpBox($"{trackCount} 条可播放轨道 · {layout.Status}。通道使用布局的权重和尺度，接触、步频与刹停距离使用模块中的用途权重和尺度。", MessageType.Info);
+            DrawChannels(layout, scoringEnabled);
         }
 
         // 展示烘焙库共用的布局维度以及运行时评分直接读取的通道权重和尺度。
@@ -110,24 +88,16 @@ namespace ThreeC.CharacterBehavior
                 bool available = (layout.Available & (1u << i)) != 0;
                 string status = !available ? "库未覆盖" : channel.Weight <= 0f ? "权重为零" :
                     scoringEnabled ? "可参与评分" : "匹配未启用";
-                string name = channel.Path ? channel.Kind.ToString() : $"{channel.Bone} {channel.Kind}";
+                string name = $"{channel.Bone} {channel.Kind}";
                 string label = $"{i + 1}. {name} ({channel.Time:G4} s)";
                 EditorGUILayout.LabelField(label, $"Weight {channel.Weight:G6}    Scale {channel.Scale:G6}    {status}");
             }
-        }
-
-        // 布局评分只从每种用途读取接触与步频，其余权重在使用兼容脚姿时生效。
-        private static void DrawUse(SerializedProperty use, bool compatibilityWeights)
-        {
-            use.isExpanded = EditorGUILayout.Foldout(use.isExpanded, use.displayName, true);
-            if (!use.isExpanded) return;
-            using (new EditorGUI.IndentLevelScope())
+            for (int i = 0; i < layout.PathChannels.Length; i++)
             {
-                var weight = use.Copy();
-                var end = use.GetEndProperty();
-                for (bool enter = true; weight.NextVisible(enter) && !SerializedProperty.EqualContents(weight, end); enter = false)
-                    using (new EditorGUI.DisabledScope(!compatibilityWeights && weight.name != "Contact" && weight.name != "Pace"))
-                        EditorGUILayout.PropertyField(weight);
+                var c = layout.PathChannels[i];
+                string requirement = c.Optional ? "辅助" : "必需";
+                EditorGUILayout.LabelField($"轨迹 #{i} {c.Kind} @ {c.Time:G4}s",
+                    $"{c.Uses} · {requirement} · Weight {c.Weight:G6}    Scale {c.Scale:G6}");
             }
         }
     }

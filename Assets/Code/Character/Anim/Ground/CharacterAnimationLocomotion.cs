@@ -49,6 +49,62 @@ namespace ThreeC.CharacterBehavior
 
         private bool hasGait, hasStartTurn, hasStop;
 
+        // 用已获准的渲染意图试选地面表现，固定步的速度历史、行程及计时保留在原实例。
+        internal CharacterAnimationIntentConverter PreviewGround(in CharacterPresentationInput frame, double externalThrough)
+        {
+            var grant = frame.GroundIntent;
+            bool external = frame.Motion.ExternallyControlled;
+            if (grant.Revision == 0 && !external) return this;
+            bool pending = frame.RevisedGroundIntent || !grant.Matches(frame.Frame) || frameNumber != frame.Motion.FrameNumber;
+            bool continuous = grant.DirectionTime > externalThrough && !external;
+            bool directionEvent = continuous && grant.PreviousDirection != grant.Direction && grant.PreviousDirection != Vector2.zero &&
+                grant.Control == GroundIntentControl.Moving && (frame.GroundTime - grant.DirectionTime <= decisions.ReverseWindowSeconds ||
+                    DirectTurnStep != 0 || ReverseReleaseStep != 0 || InputTurn?.Step > 0);
+            if (!pending && !grant.IsBlocked && !directionEvent && !external) return this;
+            var trial = (CharacterAnimationIntentConverter)MemberwiseClone();
+            var motion = frame.Motion;
+            trial.InputTurn = continuous ? InputTurn?.ForIntent(grant, frame.GroundTime, motion, locomotionKey) : null;
+            if (directionEvent && !pending)
+            {
+                if (trial.DirectTurnStep != 0) trial.DirectTurnStep = -grant.DirectionRevision;
+                if (trial.ReverseReleaseStep != 0) trial.ReverseReleaseStep = -grant.DirectionRevision;
+                return trial;
+            }
+            trial.DirectTurnStep = trial.ReverseReleaseStep = 0;
+            if (grant.IsBlocked || external)
+            {
+                if (external) trial.UsesMovingActionVariant = false;
+                trial.SetBase(IdleKey);
+                return trial;
+            }
+            if (!motion.IsValid || !frame.Feet.ReadyForMatch || motion.IsBlocked || !hasGait ||
+                (motion.CollisionFlags & CollisionFlags.Below) == 0 || overrideRequest.InstanceId != 0) return trial;
+            trial.RequestedGait = grant.Gait;
+            var direction = new Vector3(grant.Direction.x, 0f, grant.Direction.y).normalized;
+            var movement = frame.Frame;
+            movement.MoveDirection = grant.Direction;
+            float signedTurn = Vector3.SignedAngle(motion.ActualVelocity, direction, Vector3.up);
+            var step = decisions.Step(motion, grant.Context, movement, DecisionState, direction, signedTurn);
+            if (grant.Control == GroundIntentControl.Released)
+            {
+                trial.ReceiveRelease(motion, hasStop ? (DecisionRelease)step.Number(Output.ReleaseAction) : DecisionRelease.Idle);
+                return trial;
+            }
+            if (directionEvent && hasStartTurn && step.Flag(Output.DirectTurn))
+            {
+                trial.DirectTurnStep = -grant.DirectionRevision;
+                trial.DirectTurnAngle = signedTurn <= -179.999f ? 180f : signedTurn;
+                trial.DirectTurnSpeed = motion.ActualSpeed;
+                trial.DirectTurnGait = locomotionKey;
+            }
+            var stride = decisions.Stride(motion, grant.Context, DecisionState, grant.Gait, direction,
+                resuming: false, canStart: true, preserveEntry: false, followsOverride: false);
+            trial.locomotionKey = CharacterLocomotionDecisions.Key((DecisionGait)stride.Number(Output.GroundGait));
+            trial.ApplyStride((DecisionStride)stride.Number(Output.StrideAction), direction,
+                Vector3.SignedAngle(motion.Facing, direction, Vector3.up));
+            return trial;
+        }
+
         private LocomotionDecisionState DecisionState => new LocomotionDecisionState
         {
             LastGait = CharacterLocomotionDecisions.Gait(locomotionKey),
@@ -184,10 +240,35 @@ namespace ThreeC.CharacterBehavior
                 groundedTravel += motion.ActualSpeed * stepSeconds;
             else
                 groundedTravel = 0f;
-            switch ((DecisionStride)stride.Number(Output.StrideAction))
+            ApplyStride((DecisionStride)stride.Number(Output.StrideAction), expectedDirection, motion.FacingDeltaDegrees);
+            previousExpectedDirection = expectedDirection;
+            previousActualVelocity = motion.ActualVelocity;
+        }
+
+        // 收招早于下一求解步时，用真实速度及当前输入选择首个可见步态，不重复推进物理历史。
+        internal void PrepareLocomotionRelease(in CharacterAnimationContext context, in CharacterAnimationMotion motion)
+        {
+            if (!context.ReleasingToLocomotion || !context.CanStartMoving || !hasGait || !motion.IsValid || motion.IsBlocked ||
+                overrideRequest.InstanceId != 0 || (motion.CollisionFlags & CollisionFlags.Below) == 0 ||
+                (groundPhase != CharacterLocomotionPhase.Idle && !IsReleasing) || context.MoveDirection == Vector2.zero) return;
+            var direction = new Vector3(context.MoveDirection.x, 0f, context.MoveDirection.y).normalized;
+            RequestedGait = context.RequestedGait;
+            var stride = decisions.Stride(motion, context, DecisionState, RequestedGait, direction,
+                resuming: false, canStart: true, preserveEntry: false, followsOverride: false);
+            locomotionKey = CharacterLocomotionDecisions.Key((DecisionGait)stride.Number(Output.GroundGait));
+            if (locomotionKey == IdleKey) return;
+            stopEntryVelocity = Vector3.zero;
+            MainBrakeDue = false;
+            ApplyStride((DecisionStride)stride.Number(Output.StrideAction), direction, motion.FacingDeltaDegrees);
+        }
+
+        // 将地面策略选出的起步、转向或循环应用到当前步态实例。
+        private void ApplyStride(DecisionStride action, Vector3 expectedDirection, float facingDelta)
+        {
+            switch (action)
             {
                 case DecisionStride.Turn when hasStartTurn && decisions.TurnSeconds > 0f:
-                    var turn = ResolveTurnVariant(motion.FacingDeltaDegrees, expectedDirection);
+                    var turn = ResolveTurnVariant(facingDelta, expectedDirection);
                     BeginTransient(CharacterLocomotionPhase.Turning, turn, decisions.TurnSeconds);
                     break;
                 case DecisionStride.Start when hasStartTurn && decisions.StartSeconds > 0f:
@@ -200,8 +281,6 @@ namespace ThreeC.CharacterBehavior
                     SetBase(locomotionKey);
                     break;
             }
-            previousExpectedDirection = expectedDirection;
-            previousActualVelocity = motion.ActualVelocity;
         }
 
         // 在移动输入解除时延续制动、进入收步等待或回到待机。
@@ -302,13 +381,14 @@ namespace ThreeC.CharacterBehavior
         }
 
         /// <summary>丢弃上一连续性内的暂态与方向证据，等待新观测时保持最后基础动作或当前运动覆盖。</summary>
-        public void InvalidateMotion()
+        public void InvalidateMotion(bool external = false)
         {
             simulationVersion = null;
             InputTurn?.Reset();
             ReverseReleaseStep = 0;
             releaseDirection = default;
-            if (IsReleasing) locomotionKey = IdleKey;
+            if (external || IsReleasing) locomotionKey = IdleKey;
+            if (external) UsesMovingActionVariant = false;
             ClearDirections();
             lastStepWasOverride = false;
             SetBase(locomotionKey);

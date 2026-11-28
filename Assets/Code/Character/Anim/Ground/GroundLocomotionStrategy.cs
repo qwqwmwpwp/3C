@@ -8,6 +8,9 @@ namespace ThreeC.CharacterBehavior
         private Animator animator;
         private CharacterBasePoseSetup setup;
         private CharacterAnimationIntentConverter intent;
+        private CharacterAnimationIntentConverter selectedIntent;
+        private double lastExternalTime = double.NegativeInfinity;
+        private bool needsOrdinaryBaseline;
         private CharacterMotionMatcher matcher;
         private CharacterLocomotionPoseSelector poses;
         private CharacterPresentationInput input;
@@ -19,18 +22,6 @@ namespace ThreeC.CharacterBehavior
         public CharacterAnimationPlaybackPlan Plan { get; private set; }
         public CharacterAnimationComposition Owners { get; private set; }
         public CharacterAnimationMotion PoseMotion => input.Motion;
-        // 先使用驱动为该固定步冻结的地面轨迹。
-        public CharacterGroundTrajectory StepTrajectory(in CharacterAnimationMovement frame) =>
-            frame.GroundProjection?.Project(frame.FrameNumber, CharacterMatchTrajectory.DefaultWindows) ?? frame.Trajectory;
-
-        // 从独立的步时刻及本策略窗口计算该步的步态预测。
-        public CharacterAnimationMotion ProjectStep(in CharacterAnimationMovement frame, in CharacterAnimationMotion motion,
-            double time, in CharacterPresentationInput captured)
-        {
-            var projected = CharacterForecastQuery.Project(frame, motion.Trajectory, captured.Forecast, time,
-                captured.ForecastEnabled, matcher.Windows);
-            return new CharacterAnimationMotion(motion, projected);
-        }
 
         // 主线程完成地面配置、搜索索引和动作变体绑定。
         public void Bind(Animator animator, CharacterAnimationResourceCatalog resources, CharacterAnimationConfiguration config,
@@ -48,6 +39,19 @@ namespace ThreeC.CharacterBehavior
         // 按固定步推进地面意图和动作移动变体。
         public void AdvanceStep(in CharacterBasePoseInput step)
         {
+            if (step.RawMotion.ExternallyControlled)
+            {
+                lastExternalTime = step.Frame.SettledTime;
+                needsOrdinaryBaseline = true;
+                intent.InvalidateMotion(external: true);
+                ClearMatch();
+                return;
+            }
+            if (needsOrdinaryBaseline && step.RawMotion.IsValid)
+            {
+                lastExternalTime = step.Frame.SettledTime;
+                needsOrdinaryBaseline = false;
+            }
             intent.ObserveActionVariantMotion(step.RawMotion);
             intent.Receive(step.RawMotion, step.Frame);
         }
@@ -55,9 +59,16 @@ namespace ThreeC.CharacterBehavior
         // 提供当前地面或运动覆盖的语义实例。
         public CharacterAnimationRequest GetIntent() => intent.Current;
 
+        // 独立准备新的地面语义；同一观测可多次试选而不会重放固定步或动作。
+        public CharacterAnimationRequest GroundIntent(in CharacterPresentationInput frame)
+        {
+            selectedIntent = intent.PreviewGround(frame, needsOrdinaryBaseline ? double.PositiveInfinity : lastExternalTime);
+            return selectedIntent.Current;
+        }
+
         // 判断本步是否需要最终发布的轨迹来确定步态。
         public bool NeedsForecast(in CharacterAnimationMotion motion, in CharacterAnimationMovement frame) =>
-            intent.MayUsePredictedGait(motion, frame);
+            !motion.ExternallyControlled && intent.MayUsePredictedGait(motion, frame);
 
         // 资源重装配时把仍获准的覆盖交给新策略实例。
         public void ResumeContext(ICharacterDetailedPose previous, in CharacterAnimationContext context) =>
@@ -76,48 +87,56 @@ namespace ThreeC.CharacterBehavior
             matcher.Features = pose.ReadFeatures(feet);
         }
 
-        // 每个渲染批次只推进一次地面短暂动作的表现时间。
-        public void BeginFrame(in CharacterPresentationInput frame)
+        // 每个源帧只推进一次地面表现状态，在真实部位仲裁前准备移动接回。
+        public void BeginFrame(in CharacterPresentationInput frame, bool advanceTime)
         {
-            if (frame.Motion.IsValid) intent.AdvancePresentation(frame.DeltaTime);
+            if (frame.Motion.ExternallyControlled) return;
+            if (frame.Motion.IsValid)
+            {
+                if (advanceTime) intent.AdvancePresentation(frame.DeltaTime);
+            }
             else
             {
                 intent.ObserveActionVariantMotion(frame.Motion);
                 intent.InvalidateMotion();
             }
+            intent.PrepareLocomotionRelease(frame.Context, frame.Motion);
         }
 
-        // 为同一帧的每次试选重建地面轨迹和部位观测。
+        // 在每次试选中使用已冻结的地面轨迹，并按当前地面阶段准备部位观测。
         public void Prepare(in CharacterPresentationInput frame, in CharacterAnimationComposition owners,
             in CharacterPlaybackObservation observation, in CharacterAnimationPlaybackPlan last, CharacterAnimationComposer composer)
         {
-            var projected = ProjectStep(frame.Frame, frame.Motion, frame.Time, frame);
-            input = new CharacterPresentationInput(frame, projected);
+            input = frame;
             Owners = owners;
-            seen = observation.WithFootObservation(intent.Phase == CharacterLocomotionPhase.BrakeLeadIn || intent.Phase == CharacterLocomotionPhase.Stopping);
+            seen = observation.WithFootObservation(selectedIntent.Phase == CharacterLocomotionPhase.BrakeLeadIn || selectedIntent.Phase == CharacterLocomotionPhase.Stopping);
             previous = last;
             this.composer = composer;
         }
 
         // 从已提交历史试算地面片段和收步入点，将新历史附在本次候选上。
-        public CharacterBasePoseSelection SelectPose(in CharacterBasePoseInput facts)
+        public CharacterBasePoseSelection SelectPose(in CharacterBasePoseInput facts) => SelectGroundPose();
+
+        // 只重算当前地面语义与匹配历史，已封存的动作仍沿用同一仲裁时钟。
+        public CharacterBasePoseSelection SelectGroundPose()
         {
-            var owners = poses.SelectOwners(Owners, seen, previous, intent.UsesMovingActionVariant);
+            var ground = selectedIntent;
+            var owners = poses.SelectOwners(Owners, seen, previous, ground.UsesMovingActionVariant);
             var committed = matcher.SelectionHistory;
             try
             {
-                candidate = poses.EvaluateCandidate(owners, intent, matcher, input, seen, previous);
+                candidate = poses.EvaluateCandidate(owners, ground, matcher, input, seen, previous);
                 trialHistory = matcher.SelectionHistory;
             }
             finally { matcher.SelectionHistory = committed; }
-            var next = intent.PreviewRelease(candidate.Release);
-            if (next.SemanticKey != intent.Current.SemanticKey || next.InstanceId != intent.Current.InstanceId)
+            var next = ground.PreviewRelease(candidate.Release);
+            if (next.SemanticKey != ground.Current.SemanticKey || next.InstanceId != ground.Current.InstanceId)
             {
                 Owners = composer.Preview(next);
-                owners = poses.SelectOwners(Owners, seen, previous, intent.UsesMovingActionVariant);
+                owners = poses.SelectOwners(Owners, seen, previous, ground.UsesMovingActionVariant);
                 candidate = new CharacterPoseCandidate(owners, candidate.Release, candidate.Match);
             }
-            Plan = poses.Select(candidate, intent.UsesMovingActionVariant, seen, input.Motion, intent.StopEntryVelocity, previous);
+            Plan = poses.Select(candidate, ground.UsesMovingActionVariant, seen, input.Motion, ground.StopEntryVelocity, previous);
             return new CharacterBasePoseSelection(setup.BoundHandle(Plan.FullBody.StateHash), Plan.FullBody.Start.Phase);
         }
 
@@ -125,12 +144,14 @@ namespace ThreeC.CharacterBehavior
         public void CommitSelection(in CharacterBasePoseSelection selection)
         {
             matcher.SelectionHistory = trialHistory;
-            intent.ApplyRelease(candidate.Release);
+            selectedIntent.ApplyRelease(candidate.Release);
         }
 
         // 仅断开运动采样与匹配历史，保留已批准的覆盖实例和动作移动变体。
         public void InvalidateMotion()
         {
+            lastExternalTime = double.NegativeInfinity;
+            needsOrdinaryBaseline = false;
             intent.InvalidateMotion();
             ClearMatch();
         }
@@ -138,6 +159,8 @@ namespace ThreeC.CharacterBehavior
         // 角色状态或时间域已重置，清空对应的步态和运动覆盖。
         public void Reset()
         {
+            lastExternalTime = double.NegativeInfinity;
+            needsOrdinaryBaseline = false;
             intent.ResetGait(default);
             intent.ObserveActionVariantMotion(default);
             ClearMatch();
@@ -154,7 +177,7 @@ namespace ThreeC.CharacterBehavior
 #if UNITY_EDITOR
         // 向地面匹配诊断交付本帧候选和实际播放结果。
         public void Publish(in CharacterAnimationDebugSnapshot playback, double time, long step) =>
-            matcher.Publish(candidate.Match, Plan, playback, time, step);
+            matcher.Publish(candidate.Match, Plan, playback, time, input.Motion.IsValid ? input.Motion.FrameNumber : step);
 
         // 为本角色的匹配历史添加连续性边界。
         public void MarkBoundary(string reason) => CharacterMatchDebugCapture.MarkBoundary(animator, reason);

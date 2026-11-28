@@ -2,24 +2,7 @@ using UnityEngine;
 
 namespace ThreeC.CharacterBehavior
 {
-    // 保存指定时间窗的世界速度、两个累计世界位移与相对起始朝向的偏航角。
-    internal readonly struct CharacterGroundSamples
-    {
-        internal readonly Vector3 Velocity, NearTravel, FarTravel;
-        internal readonly float NearYaw, FarYaw;
-
-        // 记录从同一起点按三个时间窗采样的结果。
-        internal CharacterGroundSamples(Vector3 velocity, Vector3 nearTravel, Vector3 farTravel, float nearYaw, float farYaw)
-        {
-            Velocity = velocity;
-            NearTravel = nearTravel;
-            FarTravel = farTravel;
-            NearYaw = nearYaw;
-            FarYaw = farYaw;
-        }
-    }
-
-    // 从一次地面求解的末状态和实际驱动参数，按调用方给定的时长推算运动。
+    // 从一次地面求解的末状态和实际驱动参数，按相对步末的任意时刻推算运动。
     internal readonly struct CharacterGroundPrediction
     {
         internal readonly Vector3 Velocity, Facing;
@@ -43,64 +26,58 @@ namespace ThreeC.CharacterBehavior
             this.brake = brake;
         }
 
-        // 从求解末端起采样，速度时刻和近端时刻均在零至远端时长之间，单位秒。
-        internal CharacterGroundSamples Sample(float speedTime, float nearTime, float farTime)
+        // 在一个前瞻时刻返回世界速度、相对起点的世界位移与累计偏航角。
+        internal bool TrySample(float seconds, out Vector3 velocity, out Vector3 travel, out float yaw)
         {
+            velocity = Velocity;
+            travel = Vector3.zero;
+            yaw = 0f;
+            if (!(seconds >= 0f && seconds < float.PositiveInfinity && fixedStep > 0f)) return false;
             if (brake.IsActive)
-                return new CharacterGroundSamples(brake.Apply(Velocity, speedTime), brake.Travel(Velocity, nearTime, fixedStep),
-                    brake.Travel(Velocity, farTime, fixedStep), 0f, 0f);
-            if (steering.Active) return PredictSteering(speedTime, nearTime, farTime);
+            {
+                velocity = brake.Apply(Velocity, seconds);
+                travel = brake.Travel(Velocity, seconds, fixedStep);
+                return true;
+            }
+            if (!steering.Active)
+            {
+                velocity = Vector3.MoveTowards(Velocity, target, acceleration * seconds);
+                travel = PredictTravel(seconds);
+                float angle = CharacterGroundSteering.AngleTo(Facing, new Vector2(target.x, target.z));
+                yaw = Mathf.Clamp(angle, -turnRate * seconds, turnRate * seconds);
+                return true;
+            }
 
-            float angle = CharacterGroundSteering.AngleTo(Facing, new Vector2(target.x, target.z));
-            return new CharacterGroundSamples(Vector3.MoveTowards(Velocity, target, acceleration * speedTime),
-                PredictTravel(Velocity, target, acceleration, nearTime), PredictTravel(Velocity, target, acceleration, farTime),
-                Mathf.Clamp(angle, -turnRate * nearTime, turnRate * nearTime), Mathf.Clamp(angle, -turnRate * farTime, turnRate * farTime));
-        }
-
-        // 按同一转向积分前进到远端，途中记录指定时刻的速度、近端位移和累计转角。
-        private CharacterGroundSamples PredictSteering(float speedTime, float nearTime, float farTime)
-        {
-            Vector3 velocity = Velocity;
             float yawRate = initialYawRate;
             float goal = steering.HeadingError(Facing);
-            Vector3 position = Vector3.zero, near = Vector3.zero;
-            float yaw = 0f, nearYaw = 0f, time = 0f;
-            Vector3 futureVelocity = velocity;
-            while (time < farTime)
+            // 以求解器相同的整步更新速度和角速度，末段在前后两个整步之间插值。
+            double elapsed = 0d;
+            while (elapsed < seconds)
             {
-                Vector3 next = steering.Velocity(velocity, target, fixedStep);
+                var next = steering.Velocity(velocity, target, fixedStep);
                 float turn = steering.Turn(Mathf.DeltaAngle(yaw, goal), ref yawRate, fixedStep);
                 if (next.Equals(velocity) && turn == 0f && yawRate == 0f)
                 {
-                    if (time < speedTime) futureVelocity = velocity;
-                    if (time < nearTime) { near = position + velocity * (nearTime - time); nearYaw = yaw; }
-                    position += velocity * (farTime - time);
-                    break;
+                    travel += velocity * (float)(seconds - elapsed);
+                    return true;
                 }
-                float end = time + fixedStep;
-                if (time < speedTime && end >= speedTime)
-                    futureVelocity = Vector3.Lerp(velocity, next, (speedTime - time) / fixedStep);
-                if (time < nearTime && end >= nearTime)
-                {
-                    near = position + next * (nearTime - time);
-                    nearYaw = yaw + turn * ((nearTime - time) / fixedStep);
-                }
-                float duration = Mathf.Min(fixedStep, farTime - time);
-                position += next * duration;
-                yaw += turn * (duration / fixedStep);
-                velocity = next;
-                time = end;
+                float duration = Mathf.Min(fixedStep, (float)(seconds - elapsed));
+                float t = duration / fixedStep;
+                travel += next * duration;
+                yaw += turn * t;
+                velocity = Vector3.Lerp(velocity, next, t);
+                elapsed += fixedStep;
             }
-            return new CharacterGroundSamples(futureVelocity, near, position, nearYaw, yaw);
+            return true;
         }
 
         // 以匀加速到目标再保持速度的规则积分给定时长内的世界位移。
-        internal static Vector3 PredictTravel(Vector3 current, Vector3 target, float acceleration, float horizon)
+        private Vector3 PredictTravel(float horizon)
         {
-            if (acceleration <= 0f) return current * horizon;
-            float changing = Mathf.Min(horizon, (target - current).magnitude / acceleration);
-            Vector3 end = Vector3.MoveTowards(current, target, acceleration * changing);
-            return (current + end) * (changing * 0.5f) + end * (horizon - changing);
+            if (acceleration <= 0f) return Velocity * horizon;
+            float changing = Mathf.Min(horizon, (target - Velocity).magnitude / acceleration);
+            Vector3 end = Vector3.MoveTowards(Velocity, target, acceleration * changing);
+            return (Velocity + end) * (changing * 0.5f) + end * (horizon - changing);
         }
     }
 }

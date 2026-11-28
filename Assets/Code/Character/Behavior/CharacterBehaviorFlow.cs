@@ -5,12 +5,13 @@ using UnityEngine;
 namespace ThreeC.CharacterBehavior
 {
     /// <summary>在同一角色时间轴协调行为准入、执行、结束和结果发布。</summary>
-    public sealed class CharacterBehaviorFlow
+    internal sealed class CharacterBehaviorFlow
     {
         private readonly CharacterMovementSettings fallbackSettings = new CharacterMovementSettings();
         private readonly CharacterBehaviorRules rules;
         private readonly CharacterBehaviorRuntimeState runtime;
         private readonly CharacterBehaviorLocomotion locomotion;
+        private readonly CharacterAttackBehavior attackBehavior;
         private CharacterBehaviorId active;
         private double simulationSeconds;
         private Dictionary<CharacterBehaviorId, double> grantTimes;
@@ -105,7 +106,7 @@ namespace ThreeC.CharacterBehavior
             return new CharacterMotionCommand(time, result, input, settings, CharacterBehaviorId.None, null);
         }
 
-        // 检查实际执行的位移动作是否需要用本段总量兼容写入运动命令。
+        // 按步提供位移的扩展行为用本段实际位移生成运动命令。
         internal bool HasCustomMotion(in CharacterBehaviorFrameResult result)
         {
             foreach (var rule in rules.Actions)
@@ -116,21 +117,6 @@ namespace ThreeC.CharacterBehavior
 
         public long FrameNumber { get; private set; }
         public CharacterBehaviorFrameResult LastResetResult { get; private set; }
-        public float StaminaRemaining => runtime.StaminaRemaining;
-        public float DashCooldownRemaining => runtime.DashCooldownRemaining;
-
-        // 兼容已有调用者，角色方案由装配层创建。
-        internal static CharacterBehaviorFlow ForCharacter(CharacterBehaviorRegistration registration, bool snapshot = false) =>
-            CharacterBehaviorAssembly.ForCharacter(registration, snapshot);
-
-        /// <summary>创建使用默认角色规则的行为流程。</summary>
-        public CharacterBehaviorFlow() : this((CharacterBehaviorRule[])null)
-        {
-        }
-
-        /// <summary>追加行为规则。内置普通移动与冲刺保留，额外规则需要提供独立的行为实例。</summary>
-        public CharacterBehaviorFlow(CharacterBehaviorRule[] additionalRules, CharacterBehaviorInterrupt[] interrupts = null)
-            : this(new CharacterBehaviorAssembly(additionalRules, interrupts), false) { }
 
         // 绑定独立装配和诊断；预演与预测模式从首次准入起就禁用真实通知。
         internal CharacterBehaviorFlow(CharacterBehaviorAssembly assembly, bool snapshot)
@@ -138,28 +124,17 @@ namespace ThreeC.CharacterBehavior
             rules = assembly.Rules;
             AllowsStationaryForecast = true;
             foreach (var rule in rules.Actions)
+            {
+                if (rule.Id == CharacterBehaviorId.Attack) attackBehavior = rule.Behavior as CharacterAttackBehavior;
                 if (!(rule.Id == CharacterBehaviorId.Dash && rule.Behavior is CharacterDashBehavior ||
                     rule.Id == CharacterBehaviorId.Guard && rule.Behavior is CharacterGuardBehavior ||
                     rule.Id == CharacterBehaviorId.Attack && rule.Behavior is CharacterAttackBehavior))
                     AllowsStationaryForecast = false;
+            }
             runtime = assembly.RuntimeState;
             locomotion = assembly.Locomotion;
             forecasting = runtime.IsPrediction = snapshot;
             journal = new CharacterBehaviorJournal(rules.Participants, snapshot);
-        }
-
-        // 查询当前攻击行为及其保留的待执行招式能否共享冻结预测表。
-        internal bool SupportsSharedForecastAttack
-        {
-            get
-            {
-                foreach (var rule in rules.Actions)
-                {
-                    if (rule.Behavior is CharacterAttackBehavior attack && !attack.SupportsSharedForecastTable)
-                        return false;
-                }
-                return true;
-            }
         }
 
         // 预检整组行为后复制流程与动作状态，并让目标绑定自己的预测定义。
@@ -281,28 +256,11 @@ namespace ThreeC.CharacterBehavior
             grantTimes = null;
         }
 
-        /// <summary>用提交的输入推进一个固定步，返回本步位移和执行结果。</summary>
-        public CharacterBehaviorFrameResult Tick(CharacterInputSnapshot input, Vector2 facing,
-            float deltaTime, CharacterMovementSettings settings) => Tick(input, facing, deltaTime, settings, default);
-
-        /// <summary>携带当前实际地速推进行为，只有有限正步长会改变流程状态。</summary>
-        public CharacterBehaviorFrameResult Tick(CharacterInputSnapshot input, Vector2 facing, float deltaTime,
-            CharacterMovementSettings settings, Vector2 groundVelocity)
+        // 按时间线给出的区间推进一次；零长区间在当前位置裁决输入和状态交接。
+        internal CharacterBehaviorFrameResult AdvanceTimeline(CharacterInputSnapshot input, Vector2 facing, float deltaTime,
+            CharacterMovementSettings settings, Vector2 groundVelocity, double? start = null, double? end = null)
         {
             float dt = InputMath.NonNegative(deltaTime, 0f);
-            return dt == 0f ? ReadCurrentState(input, facing, settings, groundVelocity) :
-                Run(input, facing, dt, settings, groundVelocity, false);
-        }
-
-        // 逐帧入口按事件及动作边界精确分段；零长片段也可在该时刻裁决一次按下。
-        internal CharacterBehaviorFrameResult AdvanceTimeline(CharacterInputSnapshot input, Vector2 facing, float deltaTime,
-            CharacterMovementSettings settings, Vector2 groundVelocity, double? start = null, double? end = null) =>
-            Run(input, facing, InputMath.NonNegative(deltaTime, 0f), settings, groundVelocity, true, start, end);
-
-        // 使用同一套规则推进显式步进和时间线区间，由时间线处理端点分段。
-        private CharacterBehaviorFrameResult Run(CharacterInputSnapshot input, Vector2 facing, float dt,
-            CharacterMovementSettings settings, Vector2 groundVelocity, bool separateBoundaries, double? start = null, double? end = null)
-        {
             using var dispatch = EnterDispatch();
             if (start.HasValue) simulationSeconds = start.Value;
             settings ??= fallbackSettings;
@@ -310,7 +268,7 @@ namespace ThreeC.CharacterBehavior
 
             runtime.BeginStep(settings);
             journal.Time = simulationSeconds;
-            var context = runtime.CreateContext(input, facing, dt, settings, simulationSeconds, groundVelocity, separateBoundaries);
+            var context = runtime.CreateContext(input, facing, dt, settings, simulationSeconds, groundVelocity);
             Vector2 displacement;
             try
             {
@@ -342,9 +300,13 @@ namespace ThreeC.CharacterBehavior
             if (DispatchCancelled) return default;
             // 从首个运动回调开始，同段推进不可拆分，所有已活动行为共用完整时长。
             step.DurationCommitted = true;
+            // 区间归属取段初，推进到端点后读取的阶段只决定下一段。
+            if (context.DeltaTime > 0f) step.AttackMovement = CaptureAttackMovement(step, context.SimulationTime);
             foreach (var rule in rules.Actions)
                 if (step.IsActive(rule.Id))
                     locomotion.Combine(rule, rule.Behavior.AdvanceStep(context), ref movement, ref step);
+            // 零长裁决可能已接招或打断，使用同一时刻最终生效的状态。
+            if (context.DeltaTime == 0f) step.AttackMovement = CaptureAttackMovement(step, context.SimulationTime);
             Vector2 displacement = DispatchCancelled ? default : locomotion.Resolve(context, rules, movement, ref step);
 
             // 发布本步真正执行的结果，然后才释放已完成的参与者。
@@ -352,10 +314,16 @@ namespace ThreeC.CharacterBehavior
             foreach (var rule in rules.Actions)
                 if (step.IsActive(rule.Id))
                     rule.Behavior.RecordOutcome(step.OrdinaryMovementApproved, ref step);
+            if (!DispatchCancelled)
+                step.ForwardMotion.Accumulate(context.SimulationTime, context.SimulationTime + context.DeltaTime, ref step.AdditionalMotion);
             journal.Time = simulationSeconds + context.DeltaTime;
-            FinishCompleted(context.SeparateBoundaries && context.DeltaTime > 0f, ref step);
+            FinishCompleted(context.DeltaTime > 0f, ref step);
             return displacement;
         }
+
+        // 从活动状态机取得普通移动限制；攻击没有持有许可时返回空区间。
+        private CharacterAttackMovementWindow CaptureAttackMovement(in CharacterBehaviorStep step, double time) =>
+            step.IsActive(CharacterBehaviorId.Attack) && attackBehavior != null ? attackBehavior.CaptureMovement(time) : default;
 
         // 从现有活动许可和角色时钟建立本次推进或观测的起点。
         private CharacterBehaviorStep CreateStep() => new CharacterBehaviorStep { Active = active, StartSeconds = simulationSeconds,
@@ -369,6 +337,8 @@ namespace ThreeC.CharacterBehavior
             var step = CreateStep();
             var context = runtime.CreateContext(input, facing, 0f, settings ?? fallbackSettings, simulationSeconds, groundVelocity);
             locomotion.ReadOutcome(ref step);
+            step.AttackMovement = CaptureAttackMovement(step, context.SimulationTime);
+            step.StopsOrdinaryMovement = step.AttackMovement.BlocksAt(context.SimulationTime);
             foreach (var rule in rules.Participants)
                 rule.Behavior.ReadOutcome(ref step);
             runtime.ReadOutcome(context, ref step);
@@ -439,7 +409,10 @@ namespace ThreeC.CharacterBehavior
                 long requestId = journal.NewRequest();
                 CharacterBehaviorId blocker = default;
                 CharacterBehaviorId interruptions = default;
-                bool approved = request != null && rules.TryApprove(rule, locomotion.HasExistingPermit(context, step), step,
+                // 禁行端点已作废的上段移动许可不能继续阻挡同刻的其他动作。
+                bool moving = locomotion.HasExistingPermit(step) &&
+                    !CaptureAttackMovement(step, context.SimulationTime).BlocksAt(context.SimulationTime);
+                bool approved = request != null && rules.TryApprove(rule, moving, step,
                     out interruptions, out reason, out blocker);
                 if (DispatchCancelled) return;
                 if (!approved)

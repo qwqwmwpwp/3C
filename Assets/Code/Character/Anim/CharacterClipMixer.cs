@@ -32,6 +32,7 @@ namespace ThreeC.CharacterBehavior
             public long PlaybackId => Playback?.PlaybackId ?? 0;
             public int Hash, ClipId, Port;
             public Vector3 InertiaSuppression;
+            public CharacterActionFootGround FootGround;
             public float StartWeight, StartWeightSpeed, Weight, WeightSpeed, LogicalRate;
             public bool Timed;
             public double? NativeEnd; // 本声部向原生节点提交素材末端后，读回的引擎时间。
@@ -179,9 +180,12 @@ namespace ThreeC.CharacterBehavior
 
         public void CompleteTransition() => elapsed = Mathf.Max(elapsed, fadeTime);
 
-        public void SetInertiaSuppression(Vector3 suppression)
+        // 将当前动作的姿态规则写到目标声部，淡出的声部继续使用各自的规则。
+        public void SetPoseRules(CharacterAnimationRule rule)
         {
-            if (target != null) target.InertiaSuppression = suppression;
+            if (target == null) return;
+            target.InertiaSuppression = rule.InertiaSuppression;
+            target.FootGround = rule.FootGround;
         }
 
         public Vector3 InertiaSuppression()
@@ -310,20 +314,25 @@ namespace ThreeC.CharacterBehavior
             return new CharacterFootPlantFrame(layer, (float)(time / target.Motion.Length), voices.Count > 1, target.Motion, time);
         }
 
-        public CharacterCurveSample Permission(string curve, float evaluationDelta, string action, long? instance)
+        // 按本段实际声部权重采样一次曲线，同时累加允许贴地的贡献。
+        public CharacterCurveSample Permission(AvatarMaskBodyPart part, string curve, float evaluationDelta, string action, long? instance)
         {
-            float sum = 0f, coverage = 0f;
+            float sum = 0f, coverage = 0f, ground = 0f, animationOnly = 0f;
             foreach (var voice in voices)
             {
                 if (action != null && (voice.ActionKey != action || instance.HasValue && voice.InstanceId != instance.Value)) continue;
+                bool followsAnimation = voice.FootGround.FollowsAnimation(part);
+                if (followsAnimation) animationOnly += voice.Weight; // 无曲线的攻击也能交还或完全接管这条腿。
                 if (action != null) coverage += voice.Weight; // 实例为空时统计指定键的所有在播片段，即使素材没有 IK 曲线。
                 if (curve == null || voice.Weight <= 0f) continue;
                 double time = voice.Motion.EvaluationTime(evaluationDelta);
                 if (!voice.Motion.TryRead(curve, time, out float value)) continue;
-                sum += voice.Weight * value;
+                float contribution = voice.Weight * value;
+                sum += contribution;
+                if (!followsAnimation) ground += contribution;
                 if (action == null) coverage += voice.Weight;
             }
-            return new CharacterCurveSample(sum, coverage);
+            return new CharacterCurveSample(sum, coverage, ground, animationOnly);
         }
     }
 }

@@ -1,4 +1,3 @@
-using System;
 using UnityEditor;
 using UnityEngine;
 
@@ -29,10 +28,7 @@ namespace ThreeC.CharacterBehavior
                 found = true;
                 Debug.LogWarning($"{profile.name} / {problem}", profile);
             }
-            CharacterAnimationConfiguration animation = null;
-            try { animation = profile.AnimationConfig ? profile.AnimationConfig.Bind(new CharacterModelBindings()) : null; }
-            catch (ArgumentException error) { Report(error.Message); }
-            CharacterComboAnimationValidation.Check(profile.AttackTable, animation, Report, profile.AnimationActions);
+            CharacterComboAnimationValidation.Check(profile, Report);
             if (!found) Debug.Log($"{profile.name}：连招路线和攻击映射检查通过。", profile);
         }
     }

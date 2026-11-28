@@ -126,9 +126,8 @@ namespace ThreeC.CharacterBehavior
                 string curve, float dt, string action, long? instance)
             {
                 if (Source == null || Weight <= 0f || !Writes(part)) return previous;
-                var sample = Source.Permission(curve, dt, action, instance);
-                return new CharacterCurveSample(Mathf.Lerp(previous.Value, sample.Value, Weight),
-                    Mathf.Lerp(previous.Coverage, sample.Coverage, Weight));
+                var sample = Source.Permission(part, curve, dt, action, instance);
+                return CharacterCurveSample.Blend(previous, sample, Weight);
             }
 
             // 保留本层自己的进出掩码，其他层只按其真实覆盖减权，不在此阶段合并不同骨骼的调校。
@@ -234,9 +233,10 @@ namespace ThreeC.CharacterBehavior
             _ => handoff.Weight
         };
 
+        // 按各层对该身体部位的实际覆盖混合曲线与地面许可。
         public CharacterCurveSample Permission(AvatarMaskBodyPart part, string curve, float dt, string action, long? instance)
         {
-            var value = baseline.Permission(curve, dt, action, instance);
+            var value = baseline.Permission(part, curve, dt, action, instance);
             value = lower.MixPermission(value, part, curve, dt, action, instance);
             value = upper.MixPermission(value, part, curve, dt, action, instance);
             return handoff.MixPermission(value, part, curve, dt, action, instance);

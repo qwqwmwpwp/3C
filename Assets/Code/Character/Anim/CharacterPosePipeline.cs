@@ -16,13 +16,13 @@ namespace ThreeC.CharacterBehavior
         private readonly Transform owner;
         private readonly OrientationWarpTuning orientationTuning;
         private readonly CharacterOrientationWarp orientation;
+        internal float OrientationLookAhead => orientation == null ? 0f : CharacterOrientationWarp.DirectionLookAhead;
         private readonly CharacterInertiaTuning poseInertia, inertiaSource;
         private readonly CharacterInertiaBones inertiaBones;
         private PlayableGraph graph;
         private AnimationScriptPlayable playable;
         private NativeArray<CharacterFootObservation> feet;
         private readonly bool sampleFeet;
-        private readonly GroundMatchTuning matchTuning;
         private readonly GroundFeatureHistory featureHistory;
         private readonly CharacterStrategyBoneHistory strategyBones;
         private readonly CharacterVisualRoot visualRoot;
@@ -58,7 +58,6 @@ namespace ThreeC.CharacterBehavior
             this.poseInertia = poseInertia?.Snapshot();
             this.inertiaBones = inertiaBones;
             sampleFeet = config.SamplesFeet || config.Modules.TransitionInertia;
-            matchTuning = config.MatchCosts;
             featureHistory = new GroundFeatureHistory(config.SearchLibraries?.Layouts);
             strategyBones = new CharacterStrategyBoneHistory(strategySetup);
             visualRoot = config.Modules.VisualRoot ? new CharacterVisualRoot(config.Modules.VisualRoot) : null;
@@ -100,10 +99,10 @@ namespace ThreeC.CharacterBehavior
             if (!feet.IsCreated || feet.Length == 0 || !hasMotionVersion || motionVersion != motion.SimulationVersion ||
                 frozen || avatar != animator.avatar || player.NeedsRebind)
                 return default;
-            return CharacterFootSampler.Snapshot(feet[0], rawHistory, Mathf.Clamp(matchTuning.HistorySeconds, 0f, 0.3f));
+            return feet[0];
         }
 
-        // 主线程拷贝自定义布局所需的姿态，后台规划始终只读托管快照。
+        // 主线程拷贝特征布局所需的姿态，后台规划始终只读托管快照。
         internal GroundFeatureQuery[] ReadFeatures(in CharacterFootObservation current) => featureHistory.Read(current, rawHistory);
 
         // 交付当前模型最近一次求值的骨姿，静止角色无需先提交一个运动步。
@@ -134,9 +133,9 @@ namespace ThreeC.CharacterBehavior
             SetFrozen(false);
             float deltaTime = step.FrameDelta, animationDelta = step.GraphDelta;
             double sampleTime = step.End;
-            Ik.AdvanceHeight(motion.IsValid && (motion.CollisionFlags & CollisionFlags.Below) != 0, animationDelta);
+            bool grounded = motion.IsValid && (motion.CollisionFlags & CollisionFlags.Below) != 0;
+            Ik.PrepareWeightsAndHeight(clips, grounded, animationDelta);
             bool readsFeet = feet.Length > 0;
-            Vector2 contacts = default;
             float warpAngle = 0f;
             var probeWarp = new CharacterFootWarp(Quaternion.identity, Quaternion.identity, Vector3.zero);
             bool prepareJob = visualRoot != null || transitionBones.Length > 0 || orientation != null || poseBindings.Length > 0 ||
@@ -152,13 +151,12 @@ namespace ThreeC.CharacterBehavior
                     job.VisualRoot.Yaw = visualRoot.Yaw;
                 }
                 job.Transition.Prepare(clips.Transition);
-                float near = motion.Trajectory.Match.Valid ? motion.Trajectory.Match.Windows.x : matchTuning.Windows.x;
                 if (job.Orientation.Bound)
-                    warpAngle = orientation.Advance(clips, motion, animator.transform, animationDelta, job.VisualRoot.Yaw, near);
+                    warpAngle = orientation.Advance(clips, motion, animator.transform, animationDelta, job.VisualRoot.Yaw);
                 job.Orientation.Angle = warpAngle;
                 probeWarp = new CharacterFootWarp(Quaternion.AngleAxis(job.VisualRoot.Yaw, Vector3.up),
                     Quaternion.AngleAxis(warpAngle, Vector3.up), job.VisualRoot.Offset);
-                Ik.PrepareGround(clips, plan, ref job.Correction);
+                Ik.PrepareGround(clips, plan, grounded, ref job.Correction);
                 if (poseBindings.Length > 0)
                 {
                     job.Inertia = inertiaObservation.Prepare(selection, motion, plan, owner, poseInertia,
@@ -166,9 +164,6 @@ namespace ThreeC.CharacterBehavior
                 }
                 if (readsFeet)
                 {
-                    var left = clips.Permission(CharacterIkLimb.LeftFoot, CharacterFootSampler.LeftCurve);
-                    var right = clips.Permission(CharacterIkLimb.RightFoot, CharacterFootSampler.RightCurve);
-                    contacts = new Vector2(left.Value, right.Value);
                     var leftContact = clips.Permission(CharacterIkLimb.LeftFoot, CharacterFootSampler.LeftContactCurve);
                     var rightContact = clips.Permission(CharacterIkLimb.RightFoot, CharacterFootSampler.RightContactCurve);
                     job.Feet.SampleTime = sampleTime;
@@ -177,7 +172,7 @@ namespace ThreeC.CharacterBehavior
                 }
                 playable.SetJobData(job);
             }
-            Ik.PrepareInputs(selection, clips, playable, readsFeet, contacts, animationDelta, probeWarp);
+            Ik.PrepareInputs(selection, clips, playable, animationDelta, probeWarp);
         }
 
         // 在直接播放图中绑定骨骼、许可和脚姿缓冲区，并将作业接到最终输出。
@@ -281,13 +276,6 @@ namespace ThreeC.CharacterBehavior
                 job.Correction.AppliedModelDrop = job.Correction.RemainingModelDrop = 0f;
                 playable.SetJobData(job);
             }
-        }
-
-        // 丢弃姿态图与登记的 IK 请求，供新的状态代次重新开始。
-        public void Reset()
-        {
-            Invalidate();
-            Ik.ClearRequests();
         }
 
         // 断开本作业并释放对应缓冲区，按需为重绑保留已提交目标。

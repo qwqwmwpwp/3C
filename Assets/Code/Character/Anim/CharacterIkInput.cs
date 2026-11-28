@@ -70,7 +70,8 @@ namespace ThreeC.CharacterBehavior
 
         // 采集各独立来源本段的候选，保留显式动画请求对默认握点的优先权。
         public CharacterIkInput Sample(in CharacterAnimationComposition actions, NativeArray<CharacterIkCandidate> candidates,
-            ref int cursor, in CharacterFootProbeMotion probeMotion, float probeDelta, in CharacterFootWarp warp, CharacterClipPlayback clips)
+            ref int cursor, in CharacterFootProbeMotion probeMotion, float probeDelta, in CharacterFootWarp warp,
+            CharacterClipPlayback clips, bool allowGround)
         {
             var input = new CharacterIkInput();
             if (bones.AnimationTarget)
@@ -82,7 +83,7 @@ namespace ThreeC.CharacterBehavior
                 else if (selected) input.Animation = animation;
             }
             Requests.SampleScene(actions, bones.SceneTarget, candidates, ref cursor, ref input);
-            if (Requests.Select(CharacterIkSource.Ground, channel.ProbeGround, 0, actions, out var ground))
+            if (allowGround && Requests.Select(CharacterIkSource.Ground, channel.ProbeGround, 0, actions, out var ground))
             {
                 input.Ground = ground;
                 CharacterGroundIk.Sample(channel, owner, skeleton, walkableSlope, probeMotion, probeDelta, warp, ref hits, ref input);

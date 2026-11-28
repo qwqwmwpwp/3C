@@ -40,11 +40,10 @@ namespace ThreeC.CharacterBehavior
         internal static GroundPoseQuery Moving(bool starting, AnimationGait input, string fallback,
             CharacterMotionTrack source, CharacterAnimationMotion motion, float walkLimit, float sprintEntry)
         {
-            var path = motion.Trajectory.Match;
             var target = GaitOf(fallback);
             float speed = motion.ActualSpeed;
-            float future = path.Near.magnitude / path.Windows.x;
-            bool fasterGait = future > walkLimit + 0.001f && motion.Trajectory.FutureVelocity.magnitude > walkLimit;
+            float future = motion.Trajectory.IsValid ? motion.Trajectory.FutureVelocity.magnitude : speed;
+            bool fasterGait = future > walkLimit + 0.001f;
             var alternate = GroundTrackGait.Any;
             if (input == AnimationGait.Walk) target = GroundTrackGait.Walk;
             else if (fasterGait)
@@ -58,7 +57,7 @@ namespace ThreeC.CharacterBehavior
                 target = GroundTrackGait.Walk;
             var use = starting ? GroundMotionUse.Start : source != null && source.Gait != GroundTrackGait.Any &&
                 source.Gait != target ? GroundMotionUse.Transition : GroundMotionUse.Cycle;
-            return new GroundPoseQuery(use, target, speed, path.FarYaw,
+            return new GroundPoseQuery(use, target, speed, motion.FacingDeltaDegrees,
                 from: source?.Gait ?? GroundTrackGait.Any, alternate: alternate);
         }
 
@@ -74,7 +73,7 @@ namespace ThreeC.CharacterBehavior
             return track.Use == GroundMotionUse.Cycle || Use == GroundMotionUse.Start && track.Use == GroundMotionUse.Start;
         }
 
-        // 合法转向按有符号目标角付出软代价，循环弧线由实际近远路径评分。
+        // 合法转向按有符号目标角付出软代价，循环弧线由本用途的轨迹通道评分。
         internal float EntryPenalty(CharacterMotionTrack track)
         {
             if (track.Use == GroundMotionUse.Turn && track.Side != GroundTrackSide.Either)

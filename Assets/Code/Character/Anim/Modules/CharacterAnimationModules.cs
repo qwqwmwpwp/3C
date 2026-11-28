@@ -36,10 +36,10 @@ namespace ThreeC.CharacterBehavior
                 if (!Resources.Ready) throw new System.ArgumentException(Resources.ValidationError);
             }
             Playback = new CharacterPlaybackObserver(animator, Resources, clips);
-            Composer = new CharacterAnimationComposer(Resources.Rules, Resources.HasBinding, owner.ActionInstances);
+            Composer = new CharacterAnimationComposer(Resources.Rules, Resources.HasBinding, owner.Actions);
             Composer.UsesStrategyIntents = Strategy.Detail == null;
 #if UNITY_EDITOR
-            Composer.History = owner.PlaybackHistory;
+            owner.Actions.History = owner.PlaybackHistory;
 #endif
             Pose = CreatePose(config);
         }
@@ -109,6 +109,7 @@ namespace ThreeC.CharacterBehavior
         // 按已验证的影响范围更新资源索引、动作绑定及 IK，并保留未受影响的动作实例。
         internal void Reconfigure(CharacterAnimationConfiguration next, AnimationModuleChanges changes, CharacterAnimationContext context)
         {
+            Composer.Actions.DiscardModuleRequests(changes.ActionKeys);
             foreach (string key in changes.ActionKeys) Composer.WithdrawKey(key);
             if (changes.GroundChanged)
             {

@@ -105,7 +105,7 @@ namespace ThreeC.CharacterBehavior
                 {
                     var c = layout.Channels[i];
                     lookup[n][i] = -1;
-                    if (c.Path || (layout.Available & (1u << i)) == 0) continue;
+                    if ((layout.Available & (1u << i)) == 0) continue;
                     int bone = sources.FindIndex(b => b.Kind == c.Kind && b.Bone == c.Bone &&
                         b.Space == c.Space && b.Reference == c.Reference);
                     if (bone < 0) { bone = sources.Count; sources.Add(c); }

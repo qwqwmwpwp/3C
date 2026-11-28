@@ -39,7 +39,7 @@ namespace ThreeC.CharacterBehavior
             double physicalTime = physics.LastSolvedTime;
             Origin = new CharacterForecastOrigin(physicalTime, frame.FrameNumber, actual,
                 boundary ? timeline.Latest.Behavior : frame.Behavior, boundary ? default : frame.Input.Gait,
-                motor.DriveState, board.Rigidbody.StartCursor);
+                motor.DriveState, board.Rigidbody.StartCursor, !boundary && frame.ContainsExternalMotion);
             NeedsSolvedOrigin = false;
         }
 

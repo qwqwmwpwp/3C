@@ -9,6 +9,7 @@ namespace ThreeC.CharacterBehavior
     {
         // 复制移动配置供预测独立读取。
         internal CharacterMovementSettings Snapshot() => (CharacterMovementSettings)MemberwiseClone();
+        internal float AttackMoveBlendSeconds = CharacterBehaviorAnimationProfile.DefaultMoveBlendSeconds;
         internal const float DefaultDashSpeed = 16f;
         internal const float DefaultDashDuration = 0.2f;
         internal const float DefaultDashCooldown = 0.5f;

@@ -40,16 +40,17 @@ namespace ThreeC.CharacterBehavior
         {
         }
 
+        // 从具体按键派生攻击请求，并保留调用方提供的其他行为请求。
         public CharacterInputSnapshot(Vector2 direction, bool dashPressed, bool guardHeld,
             CharacterBehaviorId requests, CharacterMoveGait gait, AttackButtonPresses attackPresses)
         {
             Direction = InputMath.ClampDirection(direction);
             Gait = gait;
-            AttackPresses = attackPresses.First == AttackButton.None && (requests & CharacterBehaviorId.Attack) != 0
-                ? attackPresses.With(AttackButton.Light) : attackPresses;
-            Requests = requests | (dashPressed ? CharacterBehaviorId.Dash : CharacterBehaviorId.None)
+            AttackPresses = attackPresses;
+            Requests = (requests & ~CharacterBehaviorId.Attack)
+                | (dashPressed ? CharacterBehaviorId.Dash : CharacterBehaviorId.None)
                 | (guardHeld ? CharacterBehaviorId.Guard : CharacterBehaviorId.None)
-                | (AttackPresses.First != AttackButton.None ? CharacterBehaviorId.Attack : CharacterBehaviorId.None);
+                | (AttackPresses.Count > 0 ? CharacterBehaviorId.Attack : CharacterBehaviorId.None);
         }
     }
 
@@ -110,15 +111,17 @@ namespace ThreeC.CharacterBehavior
             return dashPressed;
         }
 
-        // 累计自定义行为的单次请求，本地持续输入采集不覆盖已提交的边沿。
+        // 累计不需具体按键的单次行为请求，本地持续输入采集不覆盖已提交的边沿。
         public bool PressBehavior(CharacterBehaviorId id)
         {
             ulong bits = (ulong)id;
-            if (bits == 0 || (bits & (bits - 1)) != 0 || id == CharacterBehaviorId.Move || (Peek().Requests & id) != 0) return false;
+            if (bits == 0 || (bits & (bits - 1)) != 0 || id == CharacterBehaviorId.Move || id == CharacterBehaviorId.Attack ||
+                (Peek().Requests & id) != 0) return false;
             pendingBehaviors |= bits;
             return true;
         }
 
+        // 将有效脚本攻击按键按到达顺序累计到下一次帧末裁决。
         public void PressAttack(AttackButton button) => _attackPresses = _attackPresses.With(button);
 
         /// <summary>写入最新方向并累计按下事件，多次写入会合并为一次待消费的冲刺请求。</summary>

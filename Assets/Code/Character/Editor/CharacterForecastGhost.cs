@@ -99,6 +99,7 @@ namespace ThreeC.CharacterBehavior
             }
         }
 
+        // 复制模型层级，并优先从预制体取得采样使用的初始姿态。
         private void CopyTree(Transform original, Transform parent)
         {
             var go = EditorUtility.CreateGameObjectWithHideFlags(original.name, HideFlags.HideAndDontSave);
@@ -107,7 +108,7 @@ namespace ThreeC.CharacterBehavior
             node.SetParent(parent, false);
             if (original != model)
             {
-                var reference = Application.isPlaying ? PrefabUtility.GetCorrespondingObjectFromSource(original) : null;
+                var reference = PrefabUtility.GetCorrespondingObjectFromSource(original);
                 var pose = reference ? reference : original;
                 node.SetLocalPositionAndRotation(pose.localPosition, pose.localRotation);
                 node.localScale = pose.localScale;

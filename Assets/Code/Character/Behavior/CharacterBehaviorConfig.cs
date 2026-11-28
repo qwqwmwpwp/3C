@@ -74,9 +74,9 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 在任务启动时回读注册的作者表，供本次任务的种子与模拟体分别装配独立行为。
-        internal Func<CharacterBehaviorFlow> CaptureForecastFactory(bool allowSharedAttack)
+        internal Func<CharacterBehaviorFlow> CaptureForecastFactory()
         {
-            var sharedAttack = allowSharedAttack && shareableAttackSource != null
+            var sharedAttack = shareableAttackSource != null
                 ? CharacterAttackLookup.Create(shareableAttackSource, true) : null;
             return () => CharacterBehaviorAssembly.ForCharacter(this, true, sharedAttack);
         }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using ThreeC.FollowCamera.Contracts;
+using ThreeC.Player;
 using UnityEngine;
 
 namespace ThreeC.CharacterBehavior
@@ -9,7 +10,7 @@ namespace ThreeC.CharacterBehavior
     [DisallowMultipleComponent]
     [RequireComponent(typeof(Rigidbody), typeof(CapsuleCollider))]
     [AddComponentMenu("3C/角色行为驱动器")]
-    public sealed class CharacterBehaviorDriver : MonoBehaviour, ICameraTargetContinuity
+    public sealed class CharacterBehaviorDriver : MonoBehaviour, ICameraTargetContinuity, ICharacterAnimationConfigSource
     {
         [Header("输入与能力开关")]
         [SerializeField, InspectorName("接收玩家输入")] private bool receivePlayerInput;
@@ -28,7 +29,15 @@ namespace ThreeC.CharacterBehavior
             blackboard.Configuration, profile, profileOverrides, allowGuard, useWorkerThreads);
 
         internal bool UseWorkerThreads => Configuration.UseWorkerThreads;
-        internal CharacterProfile Profile => Configuration.Profile;
+        internal CharacterProfile Profile => blackboard.Configuration.ResolveProfile(profile);
+        CharacterAnimationConfig ICharacterAnimationConfigSource.AnimationConfig
+        {
+            get
+            {
+                var role = Profile;
+                return role ? role.AnimationConfig : null;
+            }
+        }
         internal CharacterProfileOverrides Overrides => profileOverrides;
         internal CharacterMotorSettings Motor => Configuration.Motor;
 
@@ -85,12 +94,22 @@ namespace ThreeC.CharacterBehavior
             Vector3 velocity = default) => ApplyMotionBoundary(new CharacterMotionBoundary { Kind = CharacterMotionBoundaryKind.Recovery,
                 Token = token, VelocityPolicy = velocityPolicy, Velocity = velocity });
 
-        /// <summary>将脚本请求的单个行为排入下次裁决，返回是否成功入队。</summary>
-        public bool TryRequestBehavior(CharacterBehaviorId id)
+        /// <summary>在主线程将单个非攻击行为排入下次裁决，返回是否成功入队。</summary>
+        public bool TryRequestBehavior(CharacterBehaviorId id) =>
+            CanQueueBehaviorRequest() && blackboard.Input.PressBehavior(id);
+
+        /// <summary>在主线程将具体攻击按键排入下次裁决，返回值仅表示成功入队。</summary>
+        public bool TryRequestAttack(AttackButton button)
         {
-            if (continuity.InCallback || continuity.Pending || !IsSimulating || !blackboard.Simulation.Running || IsInKnockback) return false;
-            return blackboard.Input.PressBehavior(id);
+            if (!AttackButtonPresses.IsValid(button) || !CanQueueBehaviorRequest()) return false;
+            blackboard.Input.PressAttack(button);
+            return true;
         }
+
+        // 检查玩家输入归属已同步，且当前模拟和连续性允许接受新的行为输入。
+        private bool CanQueueBehaviorRequest() =>
+            !continuity.InCallback && !continuity.Pending && IsSimulating && blackboard.Simulation.Running && !IsInKnockback &&
+            blackboard.Input.WasReceivingPlayerInput == receivePlayerInput;
 
         /// <summary>控制当前角色真实行为裁决历史的记录。</summary>
         public bool BehaviorHistoryEnabled
@@ -234,7 +253,7 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 提供本角色当前是否能接收玩家输入。
-        private bool CanCapturePlayerInput() => !continuity.InCallback && !continuity.Pending && receivePlayerInput && blackboard.Simulation.Running && IsSimulating && !IsInKnockback;
+        private bool CanCapturePlayerInput() => receivePlayerInput && CanQueueBehaviorRequest();
 
         // 动画采集之前先交付已求解物理步，再在同一渲染帧消费设备边沿。
         private void Update()
@@ -275,8 +294,12 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 动画消费前按实参校验预测，可能重入的观察者改变代次时放弃读取。
-        internal CharacterMovementForecast ReadAnimationForecast() =>
-            IsSimulating ? forecast?.ReadForAnimation(this, Configuration) : null;
+        internal CharacterMovementForecast ReadAnimationForecast(out bool matchesIntent)
+        {
+            var published = IsSimulating ? forecast?.ReadForAnimation(this, Configuration) : null;
+            matchesIntent = published?.Available == true && predictor.MatchesAnimationInput(timeline.Held, timeline.Latest.Behavior, timeline.Time);
+            return published;
+        }
 
         // 固定步只消费当时已获准的运动并登记待求解记录。
         private void FixedUpdate()

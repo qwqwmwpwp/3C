@@ -209,17 +209,8 @@ namespace ThreeC.CharacterBehavior
         // 状态路径只寻址片段，身体范围由动作申请决定。
         public bool HasState(int hash) => states.ContainsKey(hash);
 
-        // 在主线程冻结可播放资源的素材身份与单片段属性。
-        internal (int id, bool single) OneShotIdentity(int hash) =>
-            (states[hash].Clip.GetInstanceID(), !states[hash].Blend.Second);
-
-        public bool CanPlayOnce(int hash)
-        {
-            var clip = StateClip(hash);
-            if (!clip) return false;
-            var state = states[hash];
-            return !(state.Blend.Second ? state.Blend.Loop : clip.isLooping) && StateSeconds(hash) > 0f && state.Speed > 0f;
-        }
+        // 安装绑定时向主线程提供状态本身，后续动作受理不再访问播放索引。
+        internal CharacterClipState ActionState(int hash) => states.TryGetValue(hash, out var state) ? state : null;
 
         // 在 Animator 上连接下身、上身和共用的全身接管输出。
         public void Open()
@@ -300,13 +291,8 @@ namespace ThreeC.CharacterBehavior
         // 读取状态的主片段，供姿态窗口定位正在播放的素材。
         public AnimationClip StateClip(int state) => states.TryGetValue(state, out var entry) ? entry.Clip : null;
 
-        public float? StateSeconds(int state)
-        {
-            var clip = StateClip(state);
-            if (!clip) return null;
-            var blend = states[state].Blend;
-            return blend.Second ? blend.Seconds : clip.length;
-        }
+        // 读取此播放状态当前素材或混合配方的时长。
+        public float? StateSeconds(int state) => ActionState(state)?.Seconds;
 
         public float LayerWeight(CharacterAnimationSource source) => body?.Weight(source) ?? 0f;
         // 采样部位混合器已经实际提交的播放状态。
@@ -315,12 +301,6 @@ namespace ThreeC.CharacterBehavior
 
         internal CharacterFootPlantFrame ReadFootPlant(in CharacterAnimationLayerPlan layer) =>
             body?.Source(layer.Demand.Source)?.ReadFootPlant(layer, delta) ?? new CharacterFootPlantFrame(layer, layer.Start.Phase, true);
-
-        public float LayerBlendDelta(float dt)
-        {
-            float step = animator.updateMode == AnimatorUpdateMode.UnscaledTime ? Time.unscaledDeltaTime : dt;
-            return Mathf.Max(0f, step * animator.speed);
-        }
 
         // 推进各部位混合及全身动作的接管，记录实际创建的播放。
         public CharacterAnimationPlaybackEmission Apply(in CharacterAnimationPlaybackPlan plan, in CharacterPlaybackFrameStep step,
@@ -363,7 +343,7 @@ namespace ThreeC.CharacterBehavior
                     played = true;
                 }
                 else if (entered) mixer.CompleteTransition();
-                mixer.SetInertiaSuppression(plan.Demand.Rule.InertiaSuppression);
+                mixer.SetPoseRules(plan.Demand.Rule);
             }
             mixer.Advance(dt, this, frame, plan.Demand.Timing);
             return played;

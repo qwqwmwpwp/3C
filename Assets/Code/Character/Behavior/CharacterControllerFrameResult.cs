@@ -75,14 +75,18 @@ namespace ThreeC.CharacterBehavior
         public CharacterGroundObservation Ground { get; }
         public CollisionFlags CollisionFlags { get; }
         /// <summary>本步应用位移和转向后的实际世界朝向，供表现层解析相对移动。</summary>
-        public Vector3 FacingDirection { get; }
+        public Vector3 FacingDirection => WorldPose.rotation * Vector3.forward;
+        public Pose WorldPose { get; }
+        public Vector3 SolvedVelocity { get; }
+        public bool HasDynamicContact { get; }
+        public bool ContainsExternalMotion { get; } // 整步包含击退等外力切片，求解后的速度不能归给普通移动。
         /// <summary>提交本步时的模拟连续性代次；恢复后旧代次速度不可作为新观测。</summary>
         public int SimulationVersion { get; }
 
         // 记录本次求解；外部运动源可继续使用其一一对应的行为序号。
         internal CharacterControllerFrameResult(CharacterBehaviorFrameResult behavior,
-            CharacterInputSnapshot input, float deltaTime, Vector3 actualDisplacement, CollisionFlags collisionFlags,
-            Vector3 facingDirection = default, int simulationVersion = 0, CharacterGroundObservation ground = default,
+            CharacterInputSnapshot input, float deltaTime, Vector3 actualDisplacement, in CharacterMotorObservation actual,
+            bool containsExternalMotion, int simulationVersion = 0, CharacterGroundObservation ground = default,
             long? frameNumber = null)
         {
             FrameNumber = frameNumber ?? behavior.FrameNumber;
@@ -91,8 +95,11 @@ namespace ThreeC.CharacterBehavior
             DeltaTime = deltaTime;
             ActualDisplacement = actualDisplacement;
             Ground = ground;
-            CollisionFlags = collisionFlags;
-            FacingDirection = facingDirection;
+            CollisionFlags = actual.Contacts;
+            WorldPose = new Pose(actual.Position, actual.Rotation);
+            SolvedVelocity = actual.Velocity;
+            HasDynamicContact = actual.HasDynamicContact;
+            ContainsExternalMotion = containsExternalMotion;
             SimulationVersion = simulationVersion;
         }
     }

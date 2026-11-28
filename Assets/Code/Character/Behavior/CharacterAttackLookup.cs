@@ -6,7 +6,8 @@ namespace ThreeC.CharacterBehavior
     internal sealed class CharacterAttackLookup
     {
         private readonly CharacterAttackTable table;
-        internal ReadOnlySpan<CharacterAttackLink> Openers => table.Openers;
+        internal CharacterBehaviorPhase BlockedMovementPhases => table.BlockedMovementPhases;
+        internal ReadOnlySpan<CharacterAttackOpener> Openers => table.Openers;
 
         // 绑定本流程用于解析路线的配置。
         private CharacterAttackLookup(CharacterAttackTable table) => this.table = table;
@@ -19,14 +20,14 @@ namespace ThreeC.CharacterBehavior
         internal ReadOnlySpan<CharacterAttackLink> Links(int id) => table.Find(id)?.Links;
 
         // 由请求方检查专属准入与冷却，许可目标始终获得独立副本。
-        internal CharacterAttackTarget Resolve(CharacterAttackLink link, CharacterBehaviorContext context,
-            CharacterAttackBehavior requester, out CharacterBehaviorRejectReason reason)
+        internal CharacterAttackTarget Resolve(CharacterAttackMove move, double time,
+            CharacterAttackStateMachine requester, out CharacterBehaviorRejectReason reason)
         {
-            int id = link.TargetId;
+            int id = (int)move;
             var definition = table.Find(id);
             reason = id == 0 ? CharacterBehaviorRejectReason.NoRoute : CharacterBehaviorRejectReason.InvalidConfiguration;
             if (definition == null) return default;
-            reason = requester.CheckAdmission(definition, context);
+            reason = requester.CheckAdmission(definition, time);
             return reason == default ? new CharacterAttackTarget(id, definition.Name, definition.Snapshot()) : default;
         }
     }

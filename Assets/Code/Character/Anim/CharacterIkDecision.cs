@@ -7,9 +7,10 @@ namespace ThreeC.CharacterBehavior
     internal struct CharacterIkWeights
     {
         public CharacterIkLimb Limb;
-        public float PositionWeight, RotationWeight, BlendSeconds, ClipPermission;
+        public float PositionWeight, RotationWeight, BlendSeconds;
+        public CharacterCurveSample Clip;
         public bool IsFoot => Limb == CharacterIkLimb.LeftFoot || Limb == CharacterIkLimb.RightFoot;
-        public float Permission => ClipPermission > 0f ? Mathf.Min(ClipPermission, 1f) : 0f;
+        public float Permission => Clip.Value;
     }
 
     // 保存各通道的目标身份、过渡进度以及地面与握持的历史。
@@ -22,6 +23,16 @@ namespace ThreeC.CharacterBehavior
         public byte WasVisibleGrip;
         public Pose Target, From;
         public CharacterGroundIkState Ground;
+
+        // 地面来源退出时清掉旧脚印与降模需求，仅撤回属于地面的目标过渡。
+        public void SuspendFootGround()
+        {
+            Ground.Release();
+            Ground.Landing.Wait();
+            if (Source != CharacterIkSource.Ground) return;
+            Source = CharacterIkSource.None;
+            Envelope = 0f;
+        }
     }
 
     // 选出唯一目标，维护同目标的连续过渡，最后发布骨架可直接使用的权重和位姿。

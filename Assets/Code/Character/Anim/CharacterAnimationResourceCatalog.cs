@@ -90,8 +90,7 @@ namespace ThreeC.CharacterBehavior
 
         private readonly HashSet<(int, CharacterMotionTrack)> groundTracks = new HashSet<(int, CharacterMotionTrack)>();
         private readonly Dictionary<int, float?> lengths = new Dictionary<int, float?>();
-        private readonly HashSet<string> oneShots = new HashSet<string>();
-        private readonly Dictionary<string, (int id, bool single)> oneShotClips = new Dictionary<string, (int, bool)>(StringComparer.Ordinal);
+        internal CharacterActionResources ActionResources { get; }
         private readonly float[] weights = new float[4];
         internal CharacterTransitionProfiles Transitions { get; set; }
         private float blendDelta;
@@ -129,6 +128,7 @@ namespace ThreeC.CharacterBehavior
         {
             requiresMovement = config.HasGait;
             this.clips = clips;
+            ActionResources = new CharacterActionResources(clips);
             Transitions = config.Transitions;
             searchLibraries = config.SearchLibraries;
             playbackLibrary = config.PlaybackLibrary;
@@ -198,7 +198,8 @@ namespace ThreeC.CharacterBehavior
                     handoff = null;
                 }
                 rules.Add(action.Key, new CharacterAnimationRule(action.Key, source, action.Priority,
-                    action.InterruptionPolicy, action.InertiaSuppression.ToVector(), action.Partners, handoff, action.OnTakeoverFallback, action.EqualPriorityTakeover));
+                    action.InterruptionPolicy, action.InertiaSuppression.ToVector(), action.Partners, handoff,
+                    action.OnTakeoverFallback, action.EqualPriorityTakeover, action.FootGround));
                 bindings.Add(action.Key, new CharacterAnimationBinding(action));
                 if (!string.IsNullOrWhiteSpace(action.MovingStateName))
                     movingBindings.Add(action.Key, new CharacterAnimationBinding(action, stateOverride: action.MovingStateName));
@@ -280,8 +281,7 @@ namespace ThreeC.CharacterBehavior
         {
             groundTracks.Clear();
             lengths.Clear();
-            oneShots.Clear();
-            oneShotClips.Clear();
+            PublishActionBindings();
             validBindings.Clear();
             validVariants.Clear();
             validMoving.Clear();
@@ -302,15 +302,7 @@ namespace ThreeC.CharacterBehavior
                 UseRunIfMissingOrShared(CharacterLocomotionKeys.WalkKey, run);
                 UseRunIfMissingOrShared(CharacterLocomotionKeys.SprintKey, run);
             }
-            foreach (var pair in validBindings)
-            {
-                CacheLength(pair.Value.StateHash);
-                if (clips.CanPlayOnce(pair.Value.StateHash))
-                {
-                    oneShots.Add(pair.Key);
-                    oneShotClips[pair.Key] = clips.OneShotIdentity(pair.Value.StateHash);
-                }
-            }
+            foreach (var pair in validBindings) CacheLength(pair.Value.StateHash);
             foreach (var value in validVariants.Values) CacheLength(value.StateHash);
             foreach (var key in validMoving) CacheLength(movingBindings[key].StateHash);
             if (searchLibraries != null)
@@ -364,56 +356,22 @@ namespace ThreeC.CharacterBehavior
         public bool IsWeightedAction(string key) => key != null && rules.TryGetValue(key, out var rule) &&
             rule.Source != CharacterAnimationSource.Baseline;
 
-        public bool CanSubmit(string key) => ready && key != null && externalKeys.Contains(key) && validBindings.ContainsKey(key);
-
-        // 查询主线程冻结的可播放单次素材，后台不读取资源对象。
-        public bool CanPlayOnce(string key) => CanSubmit(key) && oneShots.Contains(key);
-
-        // 以实际资源标识核对已冻结的播放请求；不匹配时不得复用旧素材游标。
-        internal int OneShotClipId(string key, bool singleOnly = false) => key != null && oneShotClips.TryGetValue(key, out var clip) &&
-            (!singleOnly || clip.single) ? clip.id : 0;
-
-        // 按资源入点、实际播放倍率和请求覆盖项构造从入点到末尾的独立时钟。
-        internal bool TryClock(in CharacterOneShotRequest request, double start, out CharacterPlaybackClock clock, out int clipId)
+        // 独立保存动作与素材的映射，模型暂时不兼容时依然允许其在恢复的当次调用重新受理。
+        private void PublishActionBindings()
         {
-            clock = default;
-            clipId = 0;
-            if (!CanPlayOnce(request.Key)) return false;
-            var binding = validBindings[request.Key];
-            float phase = request.StartPhase ?? binding.Start;
-            if (!(phase >= 0f && phase <= 1f)) return false;
-            float length = StateSeconds(binding.StateHash) ?? 0f;
-            float rate = Pace(binding.StateHash).Rate(null, null, 1f, out _);
-            float duration = request.Duration ?? (length * (1f - phase) / rate);
-            var handoff = rules[request.Key].Handoff;
-            float fullDuration = phase < 1f ? duration / (1f - phase) : duration;
-            float transition = request.Transition ?? (handoff != null ? Mathf.Max(0f, handoff.FullFrom - phase) * fullDuration :
-                Mathf.Max(binding.LayerBlend, binding.Transition * length));
-            clock = new CharacterPlaybackClock(start, duration, transition, phase, handoff?.StartAtZero == true);
-            if (handoff != null && clock.Valid)
-                clock.FadeOut(start + Mathf.Max(0f, handoff.ReleaseFrom - phase) * fullDuration,
-                    (1f - Mathf.Max(handoff.ReleaseFrom, phase)) * fullDuration);
-            clipId = OneShotClipId(request.Key);
-            return clock.Valid && clipId != 0;
-        }
-
-        // 主线程在每次帧采集和显式调用时核对实际素材，后台只查本批身份和值。
-        internal void CaptureOneShots()
-        {
-            foreach (string key in actionKeys)
+            ActionResources.Clear();
+            if (RequiresGround && (!HasConfiguredState(CharacterLocomotionKeys.IdleKey) ||
+                requiresMovement && !HasConfiguredState(CharacterLocomotionKeys.MoveKey))) return;
+            foreach (string key in externalKeys)
             {
-                if (validBindings.TryGetValue(key, out var binding) && clips.CanPlayOnce(binding.StateHash))
-                {
-                    oneShots.Add(key);
-                    oneShotClips[key] = clips.OneShotIdentity(binding.StateHash);
-                }
-                else
-                {
-                    oneShots.Remove(key);
-                    oneShotClips.Remove(key);
-                }
+                if (!bindings.TryGetValue(key, out var binding) || !CanUse(binding)) continue;
+                float rate = Pace(binding.StateHash).Rate(null, null, 1f, out _);
+                ActionResources.Publish(key, clips.ActionState(binding.StateHash), binding, rate, rules[key].Handoff);
             }
         }
+
+        // 核对必要步态的静态映射，使临时更换 Avatar 或 Controller 不抹掉动作索引。
+        private bool HasConfiguredState(string key) => bindings.TryGetValue(key, out var binding) && CanUse(binding);
 
         public bool HasBinding(string key) => validBindings.ContainsKey(key);
 
@@ -447,7 +405,6 @@ namespace ThreeC.CharacterBehavior
         // 在主线程捕获混合权重和推进时间，供规划使用。
         public void CaptureWeights(in CharacterPlaybackFrameStep step)
         {
-            CaptureOneShots();
             RefreshWeights(step);
         }
 

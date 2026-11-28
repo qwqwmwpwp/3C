@@ -6,67 +6,76 @@ namespace ThreeC.CharacterBehavior
     internal sealed class CharacterAnimationStepHistory
     {
         private readonly CharacterAnimationModules modules;
-        private readonly List<(CharacterAnimationMovement frame, CharacterAnimationMotion motion, bool reset, double time,
+        private readonly List<(CharacterAnimationMovement frame, CharacterAnimationMotion motion, double time,
             CharacterTrajectoryObservations trajectory)> steps =
-            new List<(CharacterAnimationMovement, CharacterAnimationMotion, bool, double, CharacterTrajectoryObservations)>();
+            new List<(CharacterAnimationMovement, CharacterAnimationMotion, double, CharacterTrajectoryObservations)>();
         internal int Count => steps.Count;
+        private int revision;
+        private bool consuming;
 
         // 绑定当前角色的策略实例集合。
         internal CharacterAnimationStepHistory(CharacterAnimationModules modules) => this.modules = modules;
 
         // 记录一个真实运动步及其原始结算时刻。
-        internal void Add(CharacterAnimationMovement frame, CharacterAnimationMotion motion, bool reset, double time) =>
-            steps.Add((frame, motion, reset, time, default));
+        internal void Add(CharacterAnimationMovement frame, CharacterAnimationMotion motion, double time) =>
+            steps.Add((frame, motion, time, default));
 
         // 丢弃旧代次尚未消费的固定步。
-        internal void Clear() => steps.Clear();
+        internal void Clear()
+        {
+            revision++;
+            steps.Clear();
+        }
 
         // 在主线程用每个真实固定步自己的时刻预取当前策略声明的轨迹点。
-        internal void CaptureTrajectories(AnimationTrajectoryPublication forecast, int count)
+        internal bool CaptureTrajectories(AnimationTrajectoryPublication forecast, int count)
         {
+            int version = revision;
             var setup = modules.Strategy.Setup;
-            if (!setup.HasTrajectoryRequests) return;
             for (int i = 0; i < count; i++)
             {
                 var step = steps[i];
-                step.trajectory = setup.CaptureTrajectory(forecast.Snapshot, step.time);
+                step.trajectory = setup.CaptureTrajectory(step.motion.Path.At(step.time, forecast));
+                if (version != revision) return false; // 外部轨迹源可在采样中重置角色或交接本前缀。
                 steps[i] = step;
             }
+            return true;
         }
 
-        // 使用最终轨迹消费固定步；即使策略抛错也不会再次调用同一步。
+        // 按源帧轨迹消费固定步前缀，策略抛错时该批次的余步也随它结束。
         internal void Consume(int count, in CharacterPresentationInput captured, bool project = false)
         {
+            if (count == 0) return;
+            if (consuming) { Clear(); return; } // 同步扩展在回调中硬切换时，旧前缀已经有人接手。
+            int version = revision;
             int consumed = 0;
             var session = modules.Strategy;
+            consuming = true;
             try
             {
-                while (consumed < count)
+                while (consumed < count && version == revision)
                 {
                     var step = steps[consumed++];
-                    if (step.reset) session.InvalidateMotion();
-                    if (step.frame.FrameNumber == 0) continue;
+                    if (step.frame.FrameNumber == 0 || version != revision) continue;
                     var motion = step.motion;
-                    if (project && session.Detail?.NeedsForecast(motion, step.frame) == true)
-                        motion = session.Detail.ProjectStep(step.frame, motion, step.time, captured);
-                    var trajectory = session.Setup.HasTrajectoryRequests ? step.trajectory :
-                        session.Setup.CaptureTrajectory(captured.Forecast, step.time);
+                    var trajectory = step.trajectory;
+                    if (project)
+                        motion = motion.WithPath(trajectory.Path, session.Detail?.NeedsForecast(motion, step.frame) == true);
+                    if (version != revision) return;
                     var facts = new CharacterBasePoseInput(step.frame, step.frame.Context, motion, trajectory,
                         step.time, step.frame.DeltaTime, captured.Observation, default, captured.Bones);
                     session.Instance.AdvanceStep(facts);
                 }
             }
-            finally { steps.RemoveRange(0, consumed); }
-        }
-
-        // 对需要稳定预测的地面批次，延后到最终发布时再消费固定步。
-        internal bool HasForecastSensitiveSteps()
-        {
-            var detail = modules.Strategy.Detail;
-            if (detail == null) return false;
-            foreach (var step in steps)
-                if (detail.NeedsForecast(step.motion, step.frame)) return true;
-            return false;
+            finally
+            {
+                consuming = false;
+                if (version == revision)
+                {
+                    revision++;
+                    steps.RemoveRange(0, count);
+                }
+            }
         }
     }
 }

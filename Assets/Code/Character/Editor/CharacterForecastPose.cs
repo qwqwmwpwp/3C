@@ -15,7 +15,7 @@ namespace ThreeC.CharacterBehavior
         private CharacterClipState cachedGroupState, lastGroupState;
         private double lastClock, clipTime;
 
-        // 取得角色的有效配置，供编辑状态和播放状态共用。
+        // 取得角色终点姿态采样所需的动画配置与动作映射。
         internal CharacterForecastPose(CharacterBehaviorAnimator owner, CharacterBehaviorDriver driver)
         {
             this.owner = owner;
@@ -35,7 +35,7 @@ namespace ThreeC.CharacterBehavior
             if (config == null) return null;
             string path = null;
             float rate = 1f;
-            bool attack = pose.HasAttackPose;
+            bool attack = actions && pose.HasAttackPose;
             AnimationClip fallback = pose.ExternallyControlled ? settings.KnockbackPreview : null;
             if (attack)
             {

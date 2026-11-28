@@ -7,11 +7,10 @@ namespace ThreeC.CharacterBehavior
     internal sealed class CharacterActionSchedule
     {
         private readonly List<CharacterAnimationDemand> pending = new List<CharacterAnimationDemand>();
-        private readonly Dictionary<CharacterActionPlayback, double> earlyStops = new Dictionary<CharacterActionPlayback, double>();
 
         // 预约开始前的撤销独立于片段时钟，可在起播之前发布终态。
-        private double Due(in CharacterAnimationDemand demand) =>
-            earlyStops.TryGetValue(demand.Playback, out double stop) ? stop : demand.Playback.Clock.Start;
+        private static double Due(in CharacterAnimationDemand demand) =>
+            Math.Min(demand.Playback.Control.EarlyStop, demand.Playback.Clock.Start);
 
         // 按有序时间线插入或重新安排一个请求。
         internal void Add(in CharacterAnimationDemand demand)
@@ -28,21 +27,13 @@ namespace ThreeC.CharacterBehavior
             pending.Insert(index, demand);
         }
 
-        // 查找外部句柄所属的预约，仅本宿主接受该句柄的定时命令。
-        internal bool Contains(CharacterActionPlayback playback) =>
-            pending.Exists(demand => demand.Playback == playback);
-
-        // 撤销未开始的预约时保留真实撤销时点，此预约从此不占用任何部位。
-        internal bool StopBeforeStart(CharacterActionPlayback playback, double at)
+        // 将起播前的撤销按其实际生效时刻重新插入时间线。
+        internal void Reschedule(CharacterActionPlayback playback)
         {
             int index = pending.FindIndex(demand => demand.Playback == playback);
-            if (index < 0 || at > playback.Clock.Start ||
-                earlyStops.TryGetValue(playback, out double previous) && at >= previous) return false;
             var demand = pending[index];
             pending.RemoveAt(index);
-            earlyStops[playback] = at;
             Add(demand);
-            return true;
         }
 
         // 返回最早未消费的起播或撤销边沿。
@@ -56,7 +47,8 @@ namespace ThreeC.CharacterBehavior
             if (pending.Count == 0 || Next > through) return false;
             demand = pending[0];
             pending.RemoveAt(0);
-            cancelled = earlyStops.Remove(demand.Playback);
+            cancelled = !double.IsPositiveInfinity(demand.Playback.Control.EarlyStop);
+            demand.Playback.Control.Scheduled = false;
             return true;
         }
 
@@ -68,7 +60,6 @@ namespace ThreeC.CharacterBehavior
                 var demand = pending[i];
                 if (!matches(demand)) continue;
                 pending.RemoveAt(i);
-                earlyStops.Remove(demand.Playback);
                 removed(demand.Playback);
             }
         }

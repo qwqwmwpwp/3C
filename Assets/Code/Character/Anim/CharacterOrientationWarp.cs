@@ -7,16 +7,17 @@ namespace ThreeC.CharacterBehavior
     internal sealed class CharacterOrientationWarp
     {
         private readonly OrientationWarpTuning tuning;
+        internal const float DirectionLookAhead = 0.15f; // 与素材匹配通道独立的视觉前瞻秒数。
         private float smoothed;
 
         // 保存本角色的平滑时间与校正范围。
         internal CharacterOrientationWarp(OrientationWarpTuning tuning) => this.tuning = tuning;
 
         // 在同一世界水平面比较路径方向，按真实速度与未被动作覆盖的循环份额衰减。
-        internal float Advance(CharacterClipPlayback clips, in CharacterAnimationMotion motion, Transform model, float dt, float visualYaw, float nearSeconds)
+        internal float Advance(CharacterClipPlayback clips, in CharacterAnimationMotion motion, Transform model, float dt, float visualYaw)
         {
-            var path = clips.CycleDirection(nearSeconds, out float coverage);
-            if (!motion.IsValid || motion.IsBlocked || (motion.CollisionFlags & CollisionFlags.Below) == 0 ||
+            var path = clips.CycleDirection(DirectionLookAhead, out float coverage);
+            if (!motion.IsValid || motion.ExternallyControlled || motion.IsBlocked || (motion.CollisionFlags & CollisionFlags.Below) == 0 ||
                 coverage <= 0f || path.sqrMagnitude < 0.000001f)
             {
                 Reset();
@@ -24,10 +25,8 @@ namespace ThreeC.CharacterBehavior
             }
             Vector3 forward = Vector3.ProjectOnPlane(model.forward, Vector3.up).normalized;
             Vector3 reference = Vector3.Cross(Vector3.up, forward) * path.x + forward * path.y;
-            Vector3 travel = motion.ActualVelocity;
-            var forecast = motion.Trajectory.Match;
-            if (forecast.Valid)
-                travel = Vector3.Lerp(travel, forecast.NearWorld / forecast.Windows.x, 0.5f);
+            Vector3 travel = motion.OrientationVelocity.HasValue
+                ? Vector3.Lerp(motion.ActualVelocity, motion.OrientationVelocity.Value, 0.5f) : motion.ActualVelocity;
             float angle = Vector3.SignedAngle(reference, travel, Vector3.up);
             float limit = Mathf.Clamp(tuning.MaxAngle, 0f, 45f);
             float target = Mathf.Sign(angle) * Mathf.Max(0f, Mathf.Abs(angle) - tuning.DeadZone);

@@ -43,10 +43,10 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 在本步裁决开始时只求值一次基础移动请求。
-        internal void ReadRequest(CharacterBehaviorContext context) => requested = movement.Evaluate(context);
+        internal void ReadRequest(CharacterBehaviorContext context) => requested = CharacterMoveBehavior.GetRequestedSpeed(context) > 0f;
 
         // 检查上步获得的基础移动许可在当前输入下是否仍有效。
-        internal bool HasExistingPermit(CharacterBehaviorContext context, in CharacterBehaviorStep step) =>
+        internal bool HasExistingPermit(in CharacterBehaviorStep step) =>
             step.IsActive(fallback.Id) && previousApproval && requested;
 
         // 合并活动动作给出的时长、限制和位移归属。
@@ -79,7 +79,7 @@ namespace ThreeC.CharacterBehavior
         {
             float seconds = locomotion.OrdinaryMovementSeconds;
             bool permittedTime = seconds > 0f;
-            if (context.SeparateBoundaries && context.DeltaTime == 0f)
+            if (context.DeltaTime == 0f)
             {
                 permittedTime = true;
                 foreach (var rule in rules.Actions)
@@ -91,7 +91,19 @@ namespace ThreeC.CharacterBehavior
                 }
             }
             if (movement.Journal.DispatchCancelled) return locomotion.Action.Displacement;
-            step.OrdinaryMovementApproved = ResolvePermit(context, rules, permittedTime, locomotion.MotionBlocker, ref step);
+            var blocker = locomotion.MotionBlocker;
+            if (step.AttackMovement.HasRestriction)
+            {
+                // 冻结重新准入的资格，物理步越过禁行终点时仍须服从其他活动行为。
+                step.CanResumeOrdinaryMovement = CanResumeAfterRestriction(rules, step, permittedTime);
+                step.StopsOrdinaryMovement = step.AttackMovement.BlocksAt(context.SimulationTime);
+                if (step.StopsOrdinaryMovement)
+                {
+                    permittedTime = false;
+                    if (blocker == default) blocker = CharacterBehaviorId.Attack;
+                }
+            }
+            step.OrdinaryMovementApproved = ResolvePermit(context, rules, permittedTime, blocker, ref step);
             if (step.OrdinaryMovementApproved && !previousApproval)
                 step.RecordGrant(fallback.Id);
             previousApproval = step.OrdinaryMovementApproved;
@@ -101,6 +113,21 @@ namespace ThreeC.CharacterBehavior
             if (!locomotion.Action.ControlsDisplacement)
                 step.DisplacementProvider = fallback.Id;
             return locomotion.Action.Displacement + movement.Update(context, seconds, step.OrdinarySpeedLimit);
+        }
+
+        // 检查重新准入的门控；精确位移动作具体交还的时长仍由其冻结采样器决定。
+        private bool CanResumeAfterRestriction(CharacterBehaviorRules rules, in CharacterBehaviorStep step, bool permittedTime)
+        {
+            if (!requested || rules.GateBlocker(fallback.Id, step.Active) != default) return false;
+            if (permittedTime) return true;
+            bool sampled = false;
+            foreach (var rule in rules.Actions)
+            {
+                if (!step.IsActive(rule.Id)) continue;
+                if (rule.HasExplicitConflictWith(fallback)) return false;
+                if (rule.ProvidesDisplacement) sampled = rule.Behavior is ICharacterIntervalMotion;
+            }
+            return sampled;
         }
 
         // 在动作留出时间时保持基础移动生命周期，新许可需要经过门控。

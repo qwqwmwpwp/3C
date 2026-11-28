@@ -165,6 +165,7 @@ namespace ThreeC.CharacterBehavior
             e.Set(Fact.ReverseLimit, reverseLimit);
             e.Set(Fact.FollowsOverride, followsOverride);
             e.Set(Fact.ActionActive, context.ActionActive);
+            e.Set(Fact.ReleasingToLocomotion, context.ReleasingToLocomotion);
             e.Set(Fact.RecoversMovement, context.RecoversMovement);
             e.Set(Fact.StartSeconds, StartSeconds);
             e.Set(Fact.RemainingSeconds, state.RemainingSeconds);

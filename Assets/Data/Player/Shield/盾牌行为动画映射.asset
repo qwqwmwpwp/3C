@@ -13,6 +13,7 @@ MonoBehaviour:
   m_Name: 盾牌行为动画映射
   m_EditorClassIdentifier:
   motionOverrideKey: motion.dash
+  attackMoveBlendSeconds: 0.12
   mappings:
   - Behavior: 4
     EntryAction: upper.raise

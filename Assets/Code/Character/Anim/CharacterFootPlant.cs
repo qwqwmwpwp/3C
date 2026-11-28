@@ -32,12 +32,33 @@ namespace ThreeC.CharacterBehavior
             return blending ? 0f : -1f; // 老资源缺少接触数据时，过渡结束后再使用动画流的许可。
         }
 
-        // 按双腿的实际归属读取直接混合器中本次求值使用的脚姿。
-        public static CharacterFootPlantFrame Read(CharacterClipPlayback clips, in CharacterAnimationPlaybackPlan plan)
+        // 读取当前脚的承重接触，旧片段缺少接触信息时沿用已有 IK 许可。
+        internal float ContactFor(CharacterIkLimb limb, float fallback)
+        {
+            float value = limb == CharacterIkLimb.LeftFoot ? Contact.x : Contact.y;
+            return State == 0 || value < 0f ? fallback : value;
+        }
+
+        // 每只脚取允许贴地的接管片段，覆盖动作退出贴地时沿用下方基础步态的承重相位。
+        public static void Read(CharacterClipPlayback clips, in CharacterAnimationPlaybackPlan plan,
+            out CharacterFootPlantFrame left, out CharacterFootPlantFrame right)
         {
             var layer = plan.LowerOwner.Weight > 0f ? plan.LowerOwner : plan.FullBody;
-            if (!layer.HasState) return default;
-            return clips.ReadFootPlant(layer);
+            left = right = default;
+            if (!layer.HasState) return;
+            var rule = layer.Demand.Rule.FootGround;
+            bool useLeft = rule.Left != CharacterFootGroundMode.FollowAnimation;
+            bool useRight = rule.Right != CharacterFootGroundMode.FollowAnimation;
+            if (useLeft || useRight) left = right = clips.ReadFootPlant(layer);
+            if (useLeft && useRight) return;
+            var baseline = plan.FullBody;
+            bool hasBase = layer.Demand.Source != CharacterAnimationSource.Baseline && baseline.HasState;
+            var baseRule = hasBase ? baseline.Demand.Rule.FootGround : default;
+            bool baseLeft = hasBase && !useLeft && baseRule.Left != CharacterFootGroundMode.FollowAnimation;
+            bool baseRight = hasBase && !useRight && baseRule.Right != CharacterFootGroundMode.FollowAnimation;
+            var underlying = baseLeft || baseRight ? clips.ReadFootPlant(baseline) : default;
+            if (!useLeft) left = baseLeft ? underlying : default;
+            if (!useRight) right = baseRight ? underlying : default;
         }
     }
 
@@ -79,6 +100,57 @@ namespace ThreeC.CharacterBehavior
         private long lastInstance;
         private byte sampled, waitForLanding;
 
+        // 只在动作完全接管后等待这只脚重新承重，普通步态曲线过零不会启动此检查。
+        internal struct LandingCheck
+        {
+            private byte pending;
+            private int platform;
+            private Vector3 lastAnkleLocal;
+            private float settledTime;
+
+            // 等待新的有效支撑，清除之前踏面上的停稳时间。
+            internal void Wait()
+            {
+                pending = 1;
+                platform = 0;
+                settledTime = 0f;
+            }
+
+            // 在真实踝位接近踏面时恢复贴地；较低踏面也可由已完全交回并停稳的承重姿势恢复。
+            internal bool Allows(in CharacterGroundFootHit hit, Vector3 ankle, in CharacterIkInput input, float contact,
+                in CharacterCurveSample clip, bool actorGrounded, float dt)
+            {
+                if (pending == 0) return true;
+                if (hit.Platform == 0 || clip.GroundValue <= 0f || contact < PlantContact)
+                {
+                    Wait();
+                    return false;
+                }
+                Vector3 local = hit.ToLocal.MultiplyPoint3x4(ankle);
+                Vector3 travel = hit.ToWorld.MultiplyVector(local - lastAnkleLocal);
+                bool continuous = platform == hit.Platform && dt > 0f;
+                platform = hit.Platform;
+                lastAnkleLocal = local;
+                float clearance = Vector3.Dot(ankle - input.Ground.Target.position, hit.Normal);
+                if (clearance > LandingHeight)
+                {
+                    // 下坡或低踏面可能比角色脚底基准更低；平地上仍抬高的脚不能靠静止超时恢复。
+                    float tolerance = SettleSpeed * dt;
+                    bool still = actorGrounded && clip.AnimationOnlyWeight == 0f && continuous &&
+                        input.Probes.HeightAboveStance(ankle) <= LandingHeight && travel.sqrMagnitude <= tolerance * tolerance;
+                    settledTime = still ? settledTime + dt : 0f;
+                    if (settledTime < SettleSeconds) return false;
+                }
+                else if (clearance > 0f && (!continuous || Vector3.Dot(travel, hit.Normal) > 0.001f))
+                {
+                    settledTime = 0f;
+                    return false;
+                }
+                this = default;
+                return true;
+            }
+        }
+
         // 在平台局部坐标中建立足底锁点，跨台阶或水平锚点超出腿长时受控释放。
         public static void Place(ref CharacterGroundIkState state, in CharacterFootPlantFrame frame, CharacterIkLimb limb,
             in CharacterGroundFootHit ground, Vector3 ankle, float gate, float positionWeight, float dt, in CharacterFootReach reach, ref Pose target)
@@ -87,8 +159,7 @@ namespace ThreeC.CharacterBehavior
             Vector3 normal = ground.Normal;
             Vector3 point = target.position;
             Vector3 local = ground.ToLocal.MultiplyPoint3x4(point);
-            float contact = limb == CharacterIkLimb.LeftFoot ? frame.Contact.x : frame.Contact.y;
-            if (frame.State == 0 || contact < 0f) contact = gate;
+            float contact = frame.ContactFor(limb, gate);
             bool changed = frame.State != history.lastState || frame.Instance != history.lastInstance;
             bool nearGround = Vector3.Dot(ankle - point, normal) <= LandingHeight;
             Vector3 movement = ground.ToWorld.MultiplyVector(local - history.lastTargetLocal);

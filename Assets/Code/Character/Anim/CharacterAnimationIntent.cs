@@ -91,6 +91,26 @@ namespace ThreeC.CharacterBehavior
         [InspectorName("保留基础动作")] KeepBaseline
     }
 
+    // 指定一只脚由素材曲线参与地形修正，或完全跟随当前动作的骨姿。
+    public enum CharacterFootGroundMode
+    {
+        [InspectorName("按片段曲线贴地")] UseClipCurve = 0,
+        [InspectorName("跟随原动画")] FollowAnimation = 1
+    }
+
+    // 保存动作对左右脚地面 IK 的独立选择，旧资源的零值沿用素材曲线。
+    [Serializable]
+    public struct CharacterActionFootGround
+    {
+        [InspectorName("左脚")] public CharacterFootGroundMode Left;
+        [InspectorName("右脚")] public CharacterFootGroundMode Right;
+
+        // 只对本动作声明跟随动画的腿屏蔽地面来源。
+        internal bool FollowsAnimation(AvatarMaskBodyPart part) =>
+            (part == AvatarMaskBodyPart.LeftLeg && Left == CharacterFootGroundMode.FollowAnimation) ||
+            (part == AvatarMaskBodyPart.RightLeg && Right == CharacterFootGroundMode.FollowAnimation);
+    }
+
     /// <summary>动画系统拥有的语义资源映射，调用方无需知道 Animator 状态路径。</summary>
     [Serializable]
     public sealed class CharacterAnimationActionSettings
@@ -125,7 +145,7 @@ namespace ThreeC.CharacterBehavior
         public CharacterAnimationInterruptionPolicy InterruptionPolicy;
         [InspectorName("分区惯性抑制"), Tooltip("动作获选时按其权重抑制相应部位的惯性。0 完全保留，1 完全抑制。")]
         public CharacterActionInertiaSuppression InertiaSuppression;
-
+        [InspectorName("足部地面 IK")] public CharacterActionFootGround FootGround;
     }
 
     /// <summary>仲裁规则只描述语义、身体范围、优先级与中断方式，不包含资源信息。</summary>
@@ -136,6 +156,7 @@ namespace ThreeC.CharacterBehavior
         public int Priority { get; }
         public CharacterAnimationInterruptionPolicy InterruptionPolicy { get; }
         public Vector3 InertiaSuppression { get; }
+        public CharacterActionFootGround FootGround { get; }
         public CharacterActionPartners Partners { get; }
         public CharacterActionHandoffSettings Handoff { get; }
         public CharacterEqualPriorityTakeover EqualPriorityTakeover { get; }
@@ -146,13 +167,15 @@ namespace ThreeC.CharacterBehavior
         public CharacterAnimationRule(string key, CharacterAnimationSource source, int priority,
             CharacterAnimationInterruptionPolicy interruptionPolicy = CharacterAnimationInterruptionPolicy.Replay,
             Vector3 inertiaSuppression = default, CharacterActionPartners partners = default, CharacterActionHandoffSettings handoff = null,
-            string onTakeoverFallback = null, CharacterEqualPriorityTakeover equalPriorityTakeover = CharacterEqualPriorityTakeover.Allow)
+            string onTakeoverFallback = null, CharacterEqualPriorityTakeover equalPriorityTakeover = CharacterEqualPriorityTakeover.Allow,
+            CharacterActionFootGround footGround = default)
         {
             Key = key;
             Source = source;
             Priority = priority;
             InterruptionPolicy = interruptionPolicy;
             InertiaSuppression = inertiaSuppression;
+            FootGround = footGround;
             partners.Keys = (string[])partners.Keys?.Clone();
             Partners = partners;
             Handoff = handoff?.Snapshot();

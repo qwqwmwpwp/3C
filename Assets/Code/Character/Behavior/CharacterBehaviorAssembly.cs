@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 
 namespace ThreeC.CharacterBehavior
@@ -15,19 +14,6 @@ namespace ThreeC.CharacterBehavior
         internal static readonly CharacterBehaviorDescriptor Dash = new CharacterBehaviorDescriptor(CharacterBehaviorId.Dash,
             _ => new CharacterDashBehavior(), priority: 100, motion: CharacterBehaviorMotionCapability.ExactInterval,
             interrupts: new[] { new CharacterBehaviorInterrupt(CharacterBehaviorId.Dash, CharacterBehaviorId.Move) });
-
-        // 兼容直接传入实例的调用者，共用默认移动、冲刺及相同的最终装配验证。
-        internal CharacterBehaviorAssembly(CharacterBehaviorRule[] additionalRules, CharacterBehaviorInterrupt[] interrupts)
-        {
-            var actions = new List<CharacterBehaviorRule> { Dash.Create(false) };
-            if (additionalRules != null) actions.AddRange(additionalRules);
-            var relations = new List<CharacterBehaviorInterrupt>(Dash.Interrupts);
-            if (interrupts != null) relations.AddRange(interrupts);
-            var movement = Move.Create(false);
-            Rules = new CharacterBehaviorRules(movement, actions.ToArray(), relations.ToArray());
-            RuntimeState = new CharacterBehaviorRuntimeState((CharacterDashBehavior)actions[0].Behavior);
-            Locomotion = new CharacterBehaviorLocomotion(movement, (CharacterMoveBehavior)movement.Behavior);
-        }
 
         // 在主线程按注册描述装配，各流程独占行为实例，可选的冻结攻击表仅供本次预测读取。
         private CharacterBehaviorAssembly(CharacterBehaviorRegistration registration, bool snapshot, CharacterAttackLookup sharedAttack)

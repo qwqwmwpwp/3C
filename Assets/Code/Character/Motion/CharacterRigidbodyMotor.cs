@@ -156,7 +156,7 @@ namespace ThreeC.CharacterBehavior
         private Quaternion initialRotation, requestedRotation;
         private readonly List<CharacterMotionSlice> stepSlices = new List<CharacterMotionSlice>();
 
-        // 逐段计算速度和转向，将整步积分得到的平均速度只交给求解器一次。
+        // 逐段积分逻辑速度和转向，在固定步末将补偿后的平均速度提交给刚体。
         internal CharacterPendingPhysicsStep DriveStep(CharacterRigidbodyBlackboard board, float dt, double end,
             long number, in CharacterDriveParameters parameters, CharacterSimulationContinuity continuity = null)
         {
@@ -172,18 +172,28 @@ namespace ThreeC.CharacterBehavior
             var contacts = ReadContacts();
             var rotation = body.rotation;
             var velocity = step.ResumeVelocity(body.velocity);
-            Vector2 request = default, action = default;
-            foreach (var slice in stepSlices) request += slice.Behavior.Displacement;
+            Vector2 baseRequest = default, action = default;
+            CharacterMotionContribution additional = default;
+            foreach (var slice in stepSlices)
+            {
+                baseRequest += slice.Behavior.BaseDisplacement;
+                var contribution = slice.Behavior.AdditionalMotion;
+                additional.Add(contribution.Source, contribution.Displacement);
+            }
+            var request = baseRequest + additional.Displacement;
             Vector3 requested = new Vector3(request.x, 0f, request.y);
             bool stepped = CharacterMotorStep.IsGroundSupported(velocity, contacts.Ground) && requested.sqrMagnitude > 0f &&
                 TryLiftOntoStep(requested / dt, dt, stepHeight, groundDot);
             Vector3 integrated = Vector3.zero;
+            Vector3 gravityCompensation = Vector3.zero;
             CharacterGroundDrive drive = default;
+            bool containsExternalMotion = false;
             foreach (var slice in stepSlices)
             {
                 float seconds = (float)(slice.End - slice.Start);
                 if (slice.Start < board.KnockbackUntil)
                 {
+                    containsExternalMotion = true;
                     CharacterMotorStep.AdvanceKnockback(ref velocity, contacts.Ground, board.KnockbackBraking, seconds);
                     step = default;
                     integrated += velocity * seconds;
@@ -191,26 +201,26 @@ namespace ThreeC.CharacterBehavior
                 }
                 bool supported = CharacterMotorStep.IsGroundSupported(velocity, contacts.Ground);
                 drive = step.Advance(slice.Behavior, slice.Input, seconds, body.position + integrated,
-                    ref velocity, contacts.Steep, contacts.Ground, contacts.Flags, supported, stepped, parameters, ref rotation);
+                    ref velocity, contacts.Steep, contacts.Ground, contacts.Flags, supported, stepped, parameters, ref rotation,
+                    ref gravityCompensation);
                 integrated += velocity * seconds;
-                action += slice.Behavior.ActionDisplacement;
+                action += slice.Behavior.BaseActionDisplacement;
             }
-            Vector3 mean = integrated / dt;
-            step.RecordSubmittedVelocity(mean, velocity, stepSlices.Count > 1);
-            if (mean != body.velocity) body.velocity = mean;
+            Vector3 submitted = step.CompleteStep(integrated, velocity, gravityCompensation, dt, stepSlices.Count > 1);
+            if (submitted != body.velocity) body.velocity = submitted;
             if (!rotation.Equals(body.rotation)) body.MoveRotation(rotation);
             var last = stepSlices[stepSlices.Count - 1];
             requestedRotation = rotation;
-            requestedVelocity = mean;
+            requestedVelocity = submitted;
             liftedPosition = body.position;
             var behavior = last.Behavior;
-            var total = behavior.WithMotion(request, action, behavior.ActionMotion, behavior.DisplacementProvider,
-                behavior.OrdinaryMovementSeconds, behavior.MoveApproved, behavior.ActionMotionStarted);
+            var total = behavior.WithMotion(baseRequest, action, behavior.ActionMotion, behavior.BaseProvider,
+                behavior.OrdinaryMovementSeconds, behavior.MoveApproved, behavior.ActionMotionStarted, additional: additional);
             previousGroundDot = submittedGroundDot;
             submittedGroundDot = groundDot;
             board.MarkSubmitted(end, startCursor);
             return new CharacterPendingPhysicsStep(total, drive, last.Input, start, dt, end, number,
-                Time.fixedTimeAsDouble, parameters.TurnSpeed);
+                Time.fixedTimeAsDouble, parameters.TurnSpeed, containsExternalMotion);
         }
 
         // 物理求解前撤销提交，恢复被本次步进写入的马达状态、速度、转向和跨阶高度。

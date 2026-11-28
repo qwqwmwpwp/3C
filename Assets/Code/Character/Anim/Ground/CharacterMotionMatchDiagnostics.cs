@@ -48,7 +48,7 @@ namespace ThreeC.CharacterBehavior
             debug.Reason = reason;
             debug.Trace.IsFallback |= isFallback;
             debug.Trace.FinishInput(false, reason);
-            if (debug.Trace.ContinuingScoring == GroundMatchScoring.None)
+            if (string.IsNullOrEmpty(debug.Continuing.State))
                 debug.Trace.ContinuingUnavailableReason ??= reason;
         }
 
@@ -70,13 +70,13 @@ namespace ThreeC.CharacterBehavior
             debug.Trace.ContinuingUnavailableReason = $"{source.LibraryLabel} · {detail}";
         }
 
-        // 保存续播候选独立的评分来源和入点代价。
+        // 保存当前轨道的续播代价及缺少前史时的诊断。
         internal static void SetContinuing(CharacterMatchDebugFrame debug, CharacterMotionTrack source, string state,
-            in GroundSearchFrame frame, float time, float rate, in GroundMatchCost cost)
+            float time, float rate, in GroundMatchCost cost)
         {
             if (debug == null) return;
-            debug.Trace.ContinuingScoring = frame.Features.Active ? GroundMatchScoring.Schema : GroundMatchScoring.Compatibility;
             debug.Trace.ContinuingUnavailableReason = cost.MissingHistory ? "当前相位缺少评分所需的前史样本" :
+                cost.MissingPath ? $"当前相位无法覆盖轨迹 #{cost.MissingPathChannel} @ {cost.MissingPathTime:F3}s" :
                 float.IsNaN(cost.Total) || float.IsInfinity(cost.Total) ? "当前相位代价无效" : null;
             debug.Continuing = new CharacterMatchDebugEntry { State = state, Library = source.LibraryLabel, Track = source.TrackLabel,
                 Time = time, Rate = rate, Cost = cost };
@@ -109,19 +109,16 @@ namespace ThreeC.CharacterBehavior
                 debug.Reason ??= "最低代价有效入点";
                 debug.Chosen = new CharacterMatchDebugEntry { State = layer.Binding.StateName, Library = layer.Binding.Library, Track = layer.Binding.Track,
                     Time = result.Time, Rate = result.Rate, Cost = result.Components };
-                if (debug.Trace.ChosenScoring == GroundMatchScoring.None) debug.Trace.ChosenScoring = debug.Scoring;
             }
             else if (result.Choice == CharacterMatchChoice.Continue && layer.Reason == CharacterAnimationPlaybackReason.ContinueMatch)
             {
                 debug.Choice = "Continue";
                 debug.Reason ??= "等待当前片段进入播放观测";
                 debug.Chosen = debug.Continuing;
-                debug.Trace.ChosenScoring = debug.Trace.ContinuingScoring;
             }
             else
             {
                 debug.Choice = "Rules";
-                debug.Trace.ChosenScoring = GroundMatchScoring.None;
                 if (result.HasEntry || result.Choice == CharacterMatchChoice.Continue)
                     Fallback(debug, "最终播放归属或制动规则已更新", true);
                 else if (debug.Reason == null)

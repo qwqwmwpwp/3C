@@ -23,28 +23,25 @@ namespace ThreeC.CharacterBehavior
         private readonly CharacterAnimationResourceCatalog resources;
         private readonly float margin, maxHold, walkLimit, sprintEntry;
         private readonly GroundMatchTuning tuning;
-        private readonly GroundFeatureLayout layout;
         private readonly GroundCandidatePolicy policy;
         private readonly string[] libraryNames;
         private readonly string libraryIssues;
         private readonly GroundSearchDecisions decisions;
         private readonly GroundLibraryObservations observations;
         internal GroundFeatureQuery[] Features { set => observations.Features = value; }
-        internal CharacterPresentationInput Input { set => observations.Input = value; }
-        internal Vector2 Windows => layout?.Active == true ? layout.Windows : tuning.Windows;
+        internal CharacterPresentationInput Input { private get; set; }
         private readonly GroundPoseSearch search;
         private readonly Dictionary<int, CharacterMotionTrack> states = new Dictionary<int, CharacterMotionTrack>();
 
         private CharacterMatchMode mode;
         private GroundMatchHistory history = default;
         private string compatibilityError;
-        // 切换匹配方式时清除历史，旧序列化值沿用原规则。
+        // 切换地面匹配方式时清除前一次的搜索历史。
         public CharacterMatchMode Mode
         {
             get => mode;
             set
             {
-                if (value != CharacterMatchMode.Apply) value = CharacterMatchMode.Rules;
                 if (value == mode) return;
                 Reset();
                 mode = value;
@@ -59,13 +56,12 @@ namespace ThreeC.CharacterBehavior
             this.resources = resources;
             decisions = new GroundSearchDecisions(config.Decisions);
             tuning = config.MatchCosts;
-            layout = config.FeatureLayout;
             var libraries = config.SearchLibraries;
             policy = config.CandidatePolicy ?? GroundCandidatePolicy.Bind(null, libraries, config.Decisions);
             search = new GroundPoseSearch(resources);
             walkLimit = Mathf.Max(0.01f, config.RunEnterSpeed);
             sprintEntry = Mathf.Max(walkLimit, config.SprintEnterSpeed);
-            observations = new GroundLibraryObservations(libraries, tuning.Windows);
+            observations = new GroundLibraryObservations(libraries);
             libraryNames = libraries?.Names;
             libraryIssues = libraries?.Issue;
             margin = InputMath.NonNegative(config.MatchMargin, 0.12f);
@@ -100,11 +96,14 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 为本轮选姿准备交还候选，实际归属、步态和承重脚均吻合时才允许使用。
-        internal void PrepareReturn(IAnimationTrajectorySnapshot forecast, double now, CharacterAnimationDemand owner,
+        internal void PrepareReturn(CharacterAnimationDemand owner,
             bool lowerCoversFeet, bool matchRecovery, CharacterAnimationMotion motion, CharacterFootObservation feet,
             in CharacterAnimationContext context, CharacterLocomotionPhase phase)
         {
             policy.ClearTrace();
+            var path = motion.Path;
+            var forecast = path.Snapshot;
+            double now = path.Time;
             if (forecast == null || !forecast.Available || mode != CharacterMatchMode.Apply || compatibilityError != null ||
                 (lowerCoversFeet && !matchRecovery) || !motion.IsValid || motion.IsBlocked || !feet.ReadyForMatch)
             {
@@ -114,20 +113,20 @@ namespace ThreeC.CharacterBehavior
             }
             if (!ReferenceEquals(history.PreviewSource, forecast) || now > history.PreviewTime + 0.12 || feet.Support != history.PreviewSupport)
                 history.PreviewTrack = null;
-            if (owner.IsLocomotion || !forecast.TrySample(now, 0f, out var origin) || // 已获准的实际交还直接在 Evaluate 查询。
+            if (owner.IsLocomotion || !path.TrySample(0f, out var origin) || // 已获准的实际交还直接在 Evaluate 查询。
                 !origin.AnticipatesMovementReturn ||
-                history.PreviewTrack != null || !forecast.TryReturnToMovement(now, out float ahead, out var next) ||
-                !observations.TryAnyGoal(ahead, out var goal)) return;
+                history.PreviewTrack != null || !path.TryReturnToMovement(out float ahead, out var next)) return;
             history.PreviewGait = next.Gait == AnimationGait.Walk ? CharacterLocomotionKeys.WalkKey :
                 next.Gait == AnimationGait.Sprint ? CharacterLocomotionKeys.SprintKey : CharacterLocomotionKeys.MoveKey;
             double returnTime = now + ahead;
             if (ReferenceEquals(history.PreviewSource, forecast) && history.PreviewSupport == feet.Support && Mathf.Abs((float)(history.PreviewTime - returnTime)) < 0.0001f)
                 return;
             float speed = Vector3.ProjectOnPlane(next.Velocity, Vector3.up).magnitude;
-            var query = new GroundPoseQuery(GroundMotionUse.Cycle, GroundPoseQuery.GaitOf(history.PreviewGait), speed, goal.FarYaw);
+            var query = new GroundPoseQuery(GroundMotionUse.Cycle, GroundPoseQuery.GaitOf(history.PreviewGait), speed);
             query = new GroundPoseQuery(query, policy.Select(query, context, phase, feet.Support, true));
             if (query.Selection.Skip) return;
-            var frame = new GroundSearchFrame(feet, goal, tuning.Profile(query.Use), speed, speed, default, resources.PlaybackClockScale, observations, query.Selection.Features, ahead);
+            var frame = new GroundSearchFrame(feet, path.Shifted(ahead), query.Use, speed, tuning.Profile(query.Use),
+                speed, speed, default, resources.PlaybackClockScale, observations, query.Selection.Features);
             history.Preview = Find(ref query, ref frame, out history.PreviewTrack, false);
             history.PreviewRule = query.Selection.Rule;
             history.PreviewSource = forecast;
@@ -167,16 +166,17 @@ namespace ThreeC.CharacterBehavior
                 history.BaseInstance = 0;
                 return Fallback("下身或基础动作已接管");
             }
-            if (!motion.Trajectory.Match.Valid && observations.TryAnyGoal(null, out var alternative))
-                motion = new CharacterAnimationMotion(motion, motion.Trajectory.WithForecast(motion.Trajectory.FutureVelocity, alternative));
-            if (compatibilityError != null || !motion.IsValid || !motion.Trajectory.Match.Valid ||
+            bool externallyControlled = motion.ExternallyControlled ||
+                motion.Path.TrySample(0f, out var origin) && origin.ExternallyControlled;
+            if (compatibilityError != null || !motion.IsValid || externallyControlled || Input.GroundIntent.IsBlocked ||
                 motion.IsBlocked || motion.Trajectory.IsBrakeObstructed || (motion.CollisionFlags & CollisionFlags.Below) == 0)
             {
                 history.Playing = null;
                 history.HandledTurn = intent.DirectTurnStep;
                 history.HandledReverse = intent.ReverseReleaseStep;
                 history.BaseInstance = 0;
-                return Fallback(compatibilityError ?? (!motion.IsValid || !motion.Trajectory.Match.Valid ? "运动观测或预测轨迹无效" : "受阻或未着地"));
+                return Fallback(compatibilityError ?? (!motion.IsValid ? "运动观测无效" : externallyControlled || Input.GroundIntent.IsBlocked ?
+                    "当前运动控制已被接管或禁止" : "受阻或未着地"));
             }
             if (!feet.ReadyForMatch || !seen.Full.Ready)
             {
@@ -225,7 +225,7 @@ namespace ThreeC.CharacterBehavior
                         turn ? intent.DirectTurnSpeed : intent.ReverseSpeed, turn ? intent.DirectTurnAngle : intent.ReverseAngle);
                 else
                 {
-                    bool starting = !recovering && intent.Phase == CharacterLocomotionPhase.Starting;
+                    bool starting = intent.Phase == CharacterLocomotionPhase.Starting && (!recovering || context.ReleasingToLocomotion);
                     if (starting && history.Playing != null && !history.Playing.IsLoop && current.fullPathHash == history.PlayingHash &&
                         current.normalizedTime * history.Playing.Seconds >= history.Playing.ExitTime) starting = false;
                     query = GroundPoseQuery.Moving(starting, intent.RequestedGait, owner.Key, hasCurrent ? source : null, motion, walkLimit, sprintEntry);
@@ -260,6 +260,7 @@ namespace ThreeC.CharacterBehavior
                     {
                         var continuingQuery = source.IsLoop ? query : history.EntryQuery;
                         var continuingFrame = Frame(continuingQuery, feet, motion);
+                        if (!source.IsLoop) continuingFrame = continuingFrame.WithoutPath(history.EntryOmittedPath);
                         if (!source.IsLoop && history.EntryWithoutPast) continuingFrame = continuingFrame.WithoutHistory();
                         debug.Trace.ContinuingIsReference = search.TryScoreCurrent(source, current, last, continuingFrame, continuingQuery, out _);
                     }
@@ -295,11 +296,7 @@ namespace ThreeC.CharacterBehavior
                     best.Cost = cost.Total;
                     winner = history.PreviewTrack;
 #if UNITY_EDITOR
-                    if (debug != null)
-                    {
-                        debug.Reason = "预测交还入点仍在宽限内";
-                        debug.Trace.ChosenScoring = previewFrame.Features.Active ? GroundMatchScoring.Schema : GroundMatchScoring.Compatibility;
-                    }
+                    if (debug != null) debug.Reason = "预测交还入点仍在宽限内";
 #endif
                 }
                 history.PreviewTrack = null;
@@ -367,6 +364,7 @@ namespace ThreeC.CharacterBehavior
                 history.EntryInput = intent.RequestedGait;
                 history.EntrySupport = feet.Support;
                 history.EntryWithoutPast = !frame.AllowPast;
+                history.EntryOmittedPath = frame.OmittedPath;
                 history.Playing = winner.IsStop ? null : winner;
                 history.PlayingHash = best.Binding.StateHash;
                 history.ObservedPlaying = false;
@@ -412,9 +410,10 @@ namespace ThreeC.CharacterBehavior
 
         // 固定查询用途及实速、起步和制动的预测输入。
         private GroundSearchFrame Frame(in GroundPoseQuery query, in CharacterFootObservation feet, in CharacterAnimationMotion motion) =>
-            new GroundSearchFrame(feet, motion.Trajectory.Match, tuning.Profile(query.Use), motion.ActualSpeed,
+            new GroundSearchFrame(feet, motion.Path, query.Use, motion.Trajectory.IsValid ? motion.Trajectory.FutureVelocity.magnitude : motion.ActualSpeed,
+                tuning.Profile(query.Use), motion.ActualSpeed,
                 GroundPlaybackPace.StartSpeed(motion, resources.WalkSpeed), motion.Trajectory, resources.PlaybackClockScale,
-                observations, query.Selection.Features, null
+                observations, query.Selection.Features
 #if UNITY_EDITOR
                 , search.DebugFrame != null
 #endif
@@ -453,6 +452,7 @@ namespace ThreeC.CharacterBehavior
         internal void Publish(in CharacterMatchResult result, in CharacterAnimationPlaybackPlan plan,
             in CharacterAnimationDebugSnapshot playback, double time, long motionStep)
         {
+            search.DebugFrame?.Trace.RecordGroundIntent(Input, Time.frameCount);
             CharacterMotionMatchDiagnostics.Publish(animator, search.DebugFrame, result, plan, playback, time, motionStep);
             search.DebugFrame = null;
         }

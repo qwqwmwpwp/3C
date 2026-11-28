@@ -10,7 +10,7 @@ namespace ThreeC.CharacterBehavior
         private readonly CharacterBehaviorAnimationBindings owner;
         private CharacterActionPlayback playback;
         private long instance;
-        private bool fading;
+        private bool fading, releasingToMove;
 
         // 绑定角色自己的招式规则和动画宿主。
         internal CharacterAttackAnimationBinding(CharacterBehaviorAnimationMapping rule, CharacterBehaviorAnimationBindings owner)
@@ -20,7 +20,7 @@ namespace ThreeC.CharacterBehavior
         }
 
         // 每条裁决都在原时刻投递，即使一帧中先后发生多次接招也保留各自的结束边界。
-        internal void Observe(in CharacterBehaviorObservation frame, bool active, bool seed)
+        internal void Observe(in CharacterBehaviorObservation frame, bool active, bool seed, bool settled)
         {
             var step = frame.Behavior;
             var attack = step.Attack;
@@ -35,7 +35,8 @@ namespace ThreeC.CharacterBehavior
                 double start = seed ? Math.Max(frame.Time, attack.StartedAt) : attack.StartedAt;
                 float elapsed = (float)(start - attack.StartedAt);
                 float remaining = presentation.AnimationSeconds - elapsed;
-                if (remaining <= 0f) return;
+                if (remaining <= 0f || seed && attack.RecoveryMoveAt is double released &&
+                    start >= presentation.MoveReleaseEnd(attack.StartedAt, released)) return;
                 var request = new CharacterOneShotRequest(rule.EntryAction, rule.Weight,
                     Mathf.Clamp01(elapsed / presentation.AnimationSeconds), remaining, Mathf.Max(0f, presentation.Entry - elapsed));
                 playback = owner.Play(request, start, frame, rule,
@@ -46,6 +47,11 @@ namespace ThreeC.CharacterBehavior
             {
                 fading = true;
                 owner.Host.FadeOut(playback, presentation.RecoveryAt(attack.StartedAt), presentation.Recovery);
+            }
+            if (settled && active && !releasingToMove && attack.RecoveryMoveAt is double at)
+            {
+                releasingToMove = true;
+                owner.Host.Release(playback, at, presentation.MoveBlendSeconds);
             }
             if (!active)
             {
@@ -63,7 +69,7 @@ namespace ThreeC.CharacterBehavior
             if (playback != null) owner.Host.Cancel(playback, at);
             playback = null;
             instance = 0;
-            fading = false;
+            fading = releasingToMove = false;
         }
     }
 }

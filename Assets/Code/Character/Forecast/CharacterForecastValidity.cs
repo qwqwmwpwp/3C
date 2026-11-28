@@ -23,7 +23,7 @@ namespace ThreeC.CharacterBehavior
     // 保存轨迹真正依赖的连续运动数值，可与原地编辑之后的新观测逐项比较。
     internal readonly struct CharacterForecastTuning
     {
-        private readonly (float walk, float run, float sprint, float turn) movement;
+        private readonly (float walk, float run, float sprint, float turn, float attackMoveBlend) movement;
         private readonly (float ground, float air, float turnSpeed, float footfall) acceleration;
         private readonly (float walk, float run, float sprint) braking, turnRise;
         private readonly (float settle, float brakingRatio, float lateralRatio) turning;
@@ -35,7 +35,7 @@ namespace ThreeC.CharacterBehavior
         internal CharacterForecastTuning(CharacterMovementSettings speeds, in CharacterDriveParameters drive)
         {
             var motor = drive.Settings;
-            movement = (speeds.WalkSpeed, speeds.MoveSpeed, speeds.SprintSpeed, speeds.MoveTurnSpeed);
+            movement = (speeds.WalkSpeed, speeds.MoveSpeed, speeds.SprintSpeed, speeds.MoveTurnSpeed, speeds.AttackMoveBlendSeconds);
             acceleration = (drive.GroundAcceleration, motor.airAcceleration, drive.TurnSpeed, drive.FootfallDistance);
             braking = (motor.walkBraking, motor.runBraking, motor.sprintBraking);
             turnRise = (motor.walkTurnRise, motor.runTurnRise, motor.sprintTurnRise);

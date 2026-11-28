@@ -21,6 +21,7 @@ namespace ThreeC.CharacterBehavior
         private bool animatorUnavailable;
         private bool clearMotionSources, resetPlaybackTime;
         private int graphGeneration;
+        private int? advancedSourceFrame;
 #if UNITY_EDITOR
         private readonly CharacterAnimationDebugTrace debugTrace = new CharacterAnimationDebugTrace();
 #endif
@@ -34,10 +35,10 @@ namespace ThreeC.CharacterBehavior
             this.logContext = logContext;
             observer = new CharacterAnimationMotionObserver(logContext.transform, configuration.IkTeleportDistance);
             modules = new CharacterAnimationModules(animator, logContext, configuration, requirePlayable);
-            planning = new CharacterPresentationJob(Plan, () => Discard(), modules.Composer.FinishPlan);
+            deliveredEndVersion = modules.Composer.PublishedEndVersion;
+            planning = new CharacterPresentationJob(Plan, AbortFrame, modules.Composer.FinishPlan);
             steps = new CharacterAnimationStepHistory(modules);
             stateVersion = currentStateVersion;
-            observer.Detail = Strategy.Detail;
             observer.Reset(latestFrame, simulationVersion);
             SynchronizeResources();
             Strategy.Detail?.ObserveContext(context);
@@ -58,18 +59,7 @@ namespace ThreeC.CharacterBehavior
             if (changes.GroundChanged) committedPlan = committedPlan.WithoutGround();
             Strategy.MarkBoundary(changes.GroundChanged ? "地面库或规则重新装配" : null);
             modules.Reconfigure(config, changes, context);
-            observer.Detail = Strategy.Detail;
             observer.ConfigureTeleport(config.IkTeleportDistance);
-        }
-
-        // 瞬移切断旧候选与预测入点，保留独立动作的时钟。
-        private void ResetGroundHistory()
-        {
-            graphGeneration++;
-            Strategy.MarkBoundary("地面运动观测不连续");
-            Discard();
-            committedPlan = committedPlan.WithoutGround();
-            modules.Player.AfterEvaluation(Pose.ClearPose);
         }
 
         // 只向当前行为代次提供运动观测。
@@ -77,32 +67,41 @@ namespace ThreeC.CharacterBehavior
             int simulationVersion, bool simulating) => currentStateVersion == stateVersion
             ? observer.Read(latestFrame, simulationVersion, simulating) : default;
 
-        // 记录已结算的固定步及外部来源提供的表现轨迹，供步态历史按原顺序消费。
-        public void Receive(CharacterAnimationMovement frame, int simulationVersion, bool simulating, double time)
+        // 在源帧记录实际位置与固定步投影，此入口只访问主线程独占的观测器。
+        internal bool SampleMotion(CharacterAnimationMovement frame, int simulationVersion, bool simulating,
+            out CharacterAnimationMotion motion, out bool resetPose)
         {
-            Join();
-            bool received = observer.Receive(frame, simulationVersion, simulating, out bool resetPose);
-            if (resetPose) ResetGroundHistory();
-            if (received)
-                steps.Add(frame, observer.Read(frame, simulationVersion, simulating), resetPose, time);
-            else if (resetPose) steps.Add(default, default, true, time);
+            bool received = observer.Receive(frame, simulationVersion, simulating, out resetPose);
+            motion = observer.Read(frame, simulationVersion, simulating);
+            return received;
         }
 
-        // 交接规划后立即应用已批准的表现覆盖，最终提交使用最新状态。
-        internal void ReceiveContext(in CharacterAnimationContext context, double time)
+        // 读侧按接受顺序交接当前地面连续性内的实测固定步。
+        internal void ReplayMotion(CharacterAnimationMovement frame, CharacterAnimationMotion motion, double time) =>
+            steps.Add(frame, motion, time);
+
+        // 预览表现覆盖，将产生的基线变化留在原顺序槽位等候最终仲裁。
+        internal CharacterAnimationRequest? ReceiveContext(in CharacterAnimationContext context)
         {
-            Join();
+            int generation = graphGeneration;
             var before = Strategy.Instance.GetIntent();
+            if (generation != graphGeneration) return null;
             Strategy.Detail?.ObserveContext(context);
             var after = Strategy.Instance.GetIntent();
-            if (before.SemanticKey != after.SemanticKey || before.InstanceId != after.InstanceId)
-                modules.Composer.ChangeBaseline(after, time);
-            if (batch.Pending) batch.RefreshContext(context);
+            return generation == graphGeneration && (before.SemanticKey != after.SemanticKey || before.InstanceId != after.InstanceId)
+                ? after : (CharacterAnimationRequest?)null;
         }
 
-        // 采样动画更新所需输入，并处理暂停、Animator 停用与资源缺失。
-        public bool Capture(CharacterAnimationMovement latestFrame, CharacterAnimationContext context, int currentStateVersion,
-            int simulationVersion, bool simulating, float deltaTime, double now, AnimationTrajectoryPublication forecast)
+        // 核验源帧后按原时刻登记基线优先级变化，与同帧动作命令保持顺序。
+        internal void ApplyBaseline(in CharacterAnimationRequest request, double time) => modules.Composer.ChangeBaseline(request, time);
+
+        // 在源帧末读取图步长，推迟求值时沿用这一份时间预算。
+        internal float ReadGraphDelta(float deltaTime) => modules.Player.ReadGraphDelta(deltaTime);
+
+        // 将封存的输入与上一次实际播放观测组成规划批次，处理停用和资源缺失。
+        public bool Capture(CharacterAnimationMovement latestFrame, CharacterAnimationMotion motion,
+            CharacterAnimationContext context, int currentStateVersion, int simulationVersion, bool simulating,
+            int sourceFrame, float deltaTime, float graphDelta, double now, AnimationTrajectoryPublication forecast, AnimationGroundIntent groundIntent)
         {
             Join();
             if (batch.Pending) Discard();
@@ -114,15 +113,15 @@ namespace ThreeC.CharacterBehavior
                 resetPlaybackTime = false;
                 Pose.ClearPose();
             }
-            Receive(latestFrame, simulationVersion, simulating, now); // 补读遗漏的固定步提交，观测端负责去重。
-            CharacterAnimationMotion motion = observer.Read(latestFrame, simulationVersion, simulating);
 #if UNITY_EDITOR
             debugTrace.CaptureSimulation(simulationVersion);
 #endif
             if (animator == null || !animator.isActiveAndEnabled)
             {
                 SynchronizeResources(force: !animator && !animatorUnavailable);
+                int generationBeforeSteps = graphGeneration;
                 steps.Consume(steps.Count, batch.Input);
+                if (generationBeforeSteps != graphGeneration) return false;
                 // Animator 停用时仍接收固定步，恢复时重发播放状态并重建步态相位。
                 if (!animatorUnavailable)
                 {
@@ -145,7 +144,9 @@ namespace ThreeC.CharacterBehavior
             bool ready = SynchronizeResources();
             if (!simulating || !ready)
             {
+                int generationBeforeSteps = graphGeneration;
                 steps.Consume(steps.Count, batch.Input);
+                if (generationBeforeSteps != graphGeneration) return false;
                 Strategy.Detail?.InvalidateMotion();
                 if (ready && !simulating) Pose.SetFrozen(true);
                 if (!ready) Pose.Invalidate();
@@ -157,22 +158,34 @@ namespace ThreeC.CharacterBehavior
 #endif
                 return false;
             }
-            modules.Composer.SetTime(now);
-            modules.Resources.CaptureWeights(modules.Player.CaptureFrame(now, deltaTime));
-            modules.Composer.RetireChangedClips(modules.Resources);
+            int generation = graphGeneration;
+            int count = steps.Count;
             var feet = motion.IsValid ? Pose.ReadFeet(motion) : default;
             Strategy.Detail?.Capture(Pose, feet);
             var seen = modules.Playback.Capture(committedPlan.FullBody, feet);
             var input = new CharacterPresentationInput(latestFrame, context, motion, forecast, seen, feet,
-                deltaTime, now, Pose.ReadStrategyBones(motion), Strategy.Setup);
-            steps.CaptureTrajectories(forecast, steps.Count);
-            batch = new CharacterPresentationWork(input, steps.Count, steps.HasForecastSensitiveSteps(),
-                currentStateVersion, simulationVersion, animator.avatar);
+                deltaTime, now, Pose.ReadStrategyBones(motion), Strategy.Setup, groundIntent, Pose.OrientationLookAhead);
+            if (generation != graphGeneration || !steps.CaptureTrajectories(forecast, count)) return false;
+            if (generation != graphGeneration) return false;
+            if (!animator || !animator.isActiveAndEnabled || modules.Player.NeedsRebind)
+            {
+                steps.Clear();
+                return false;
+            }
+            modules.Composer.SetTime(now);
+            var sourceTime = new CharacterPlaybackFrameStep(now, 1d, deltaTime, graphDelta);
+            modules.Resources.CaptureWeights(modules.Player.PreviewFrame(sourceFrame, sourceTime));
+            modules.Composer.RetireChangedClips(modules.Resources);
+            batch = new CharacterPresentationWork(input, count, sourceFrame, sourceTime, currentStateVersion, simulationVersion, animator.avatar);
             return true;
         }
 
-        // 交由此角色独占的规划任务执行本批候选选择。
-        internal void Schedule(bool threaded) => planning.Schedule(threaded);
+        // 需要先交接动作的帧让工作线程推进固定步，将唯一一次候选选择放在实际仲裁之后。
+        internal void Schedule(bool threaded, bool hasArbitrationChanges)
+        {
+            batch.DeferSelection = hasArbitrationChanges;
+            planning.Schedule(threaded);
+        }
 
         // 发布或复用可变模块前在主线程收回当前批次。
         internal void Join() => planning.Join();
@@ -193,58 +206,44 @@ namespace ThreeC.CharacterBehavior
         internal bool CanApply(int state, int simulation, bool simulating) =>
             simulating && animator && animator.isActiveAndEnabled && SynchronizeResources() && batch.Matches(state, simulation, animator.avatar);
 
-        // 按计划时点提交绑定；预测敏感的步态要等最终核对后才用于选姿。
+        // 用同一份封存预测推进固定步并建立表现观测，仲裁已完整时即可试选。
         private void Plan()
         {
             using var sample = CharacterPresentationBatch.Planning.Auto();
+            int generation = graphGeneration;
             modules.Composer.BeginPlan();
-            if (!batch.AwaitingGaitForecast) PlanSelection();
-        }
-
-        // 按序交付固定步并只推进一次表现时钟，后续同帧重选复用其结果。
-        private void PlanSelection()
-        {
-            bool project = batch.AwaitingGaitForecast;
             batch.ClaimSteps();
-            steps.Consume(batch.CoveredSteps, batch.Input, project);
-            Strategy.Detail?.BeginFrame(batch.Input);
+            steps.Consume(batch.CoveredSteps, batch.Input, project: true);
+            if (generation != graphGeneration || !batch.Pending) return;
+            bool advanceTime = advancedSourceFrame != batch.SourceFrame;
+            advancedSourceFrame = batch.SourceFrame;
+            Strategy.Detail?.BeginFrame(batch.Input, advanceTime);
+            if (generation != graphGeneration || !batch.Pending) return;
             batch.Observed = batch.Input.Observation;
-            SelectPose();
+            if (!batch.DeferSelection) SelectPose();
         }
 
         // 用当前仲裁、冻结观测和已提交的历史试选本批姿势。
         private void SelectPose()
         {
             Strategy.Select(batch.Input, batch.Observed, committedPlan, modules.Composer);
-            batch.Selected();
         }
 
-        // 在提交前更新本帧的预测输入，轨迹发生变化时重新选择。
-        internal void RefreshForecast(AnimationTrajectoryPublication published)
-        {
-            if (batch.Pending && batch.RefreshForecast(published) && !batch.StepsConsumed)
-                steps.CaptureTrajectories(published, batch.CoveredSteps);
-        }
-
-        // 在预测核对后处理尚未计划的步态批次，并提交动画组合。
-        internal void Apply()
+        // 收回规划后只用最新获准的地面意图替换试选，其余时钟、回执和姿态按原批提交。
+        internal void Apply(CharacterPresentationInbox inbox, CharacterAnimationMovement frame, CharacterAnimationMotion motion, double now)
         {
             if (!batch.Pending) return;
             try
             {
-                if (batch.AwaitingGaitForecast)
-                {
-                    PlanSelection();
-                }
                 modules.Composer.BeginPlan(); // 单次动作的完成回执随最终播放结果发布。
-                ApplySelection();
+                ApplySelection(inbox, frame, motion, now);
                 batch = default;
             }
-            catch { Discard(); throw; }
+            catch { AbortFrame(); throw; }
         }
 
         // 核对单次动作回执并重新选择，完成播放下发后发布最终结果。
-        private void ApplySelection()
+        private void ApplySelection(CharacterPresentationInbox inbox, in CharacterAnimationMovement frame, in CharacterAnimationMotion measured, double now)
         {
             int generation = graphGeneration;
             // 片段和终态监听者都可能重置、暂停、换模或拆图，继续选姿前须保留原绑定。
@@ -262,11 +261,12 @@ namespace ThreeC.CharacterBehavior
                 return false;
             }
 
+            var intent = Strategy.Instance.GetIntent();
+            if (!Current()) return;
+            modules.Player.RegisterFrame(batch.SourceFrame, batch.SourceTime);
             // 只消费已经到达本批截止时刻的预约，尚未生效的请求留给后续批次。
-            (bool NeedsSelection, long PublishedEndVersion) Drain() => modules.Player.DrainRetired(
-                modules.Composer, Strategy.Instance.GetIntent(), batch.Input.Time, Pose, batch.Input.Motion, Current, ref committedPlan);
-
-            var settled = Drain();
+            var settled = modules.Player.DrainRetired(
+                modules.Composer, intent, batch.Input.Time, Pose, batch.Input.Motion, Current, ref committedPlan);
             if (!Current()) return;
             bool changed = settled.NeedsSelection;
             if (settled.PublishedEndVersion != deliveredEndVersion)
@@ -274,19 +274,38 @@ namespace ThreeC.CharacterBehavior
                 deliveredEndVersion = settled.PublishedEndVersion;
                 logContext.PublishPlaybackSettled();
                 if (!Current()) return;
-                // 本批只通知一次；回调追加的动作和撤销在最终选姿前生效，其新终态下批通知。
-                Drain();
-                if (!Current()) return;
-                changed = true;
             }
-            RefreshForecast(logContext.CurrentTrajectory);
             var step = modules.Player.Remaining;
             if (changed)
             {
                 modules.Resources.RefreshWeights(step);
                 batch.Observed = modules.Playback.Capture(committedPlan.FullBody, batch.Input.Feet);
             }
-            if (changed || batch.NeedsSelection) SelectPose();
+            var latest = inbox.GroundIntents.Latest;
+            var published = inbox.Trajectories.Read(latest.Revision);
+            bool revised = latest.Revision > batch.Input.GroundIntent.Revision && latest.Time <= now;
+            bool lostControl = measured.ExternallyControlled && !batch.Input.Motion.ExternallyControlled;
+            if (Strategy.Detail != null && (revised || lostControl || published.PublicationRevision != batch.Input.PublicationRevision))
+            {
+                var input = new CharacterPresentationInput(batch.Input, latest, frame, measured, now, published, Pose.OrientationLookAhead);
+                if (!Current()) return;
+                Strategy.SelectGround(input, batch.Observed, committedPlan, modules.Composer);
+                if (!Current()) return;
+            }
+            else if (changed || batch.DeferSelection)
+            {
+                SelectPose();
+                if (!Current()) return;
+            }
+            // 扩展在试选查询中同步撤回预测时，用已结算历史作最后一次地面裁决，避免反复调用被撤回的来源。
+            if (Strategy.Detail != null && (published.PublicationRevision != inbox.Trajectories.Revision ||
+                latest.Revision != inbox.GroundIntents.Latest.Revision))
+            {
+                var measuredOnly = new AnimationTrajectoryPublication(true, null, 0, inbox.Trajectories.Revision);
+                var input = new CharacterPresentationInput(batch.Input, inbox.GroundIntents.Latest, frame, measured, now, measuredOnly, 0f);
+                Strategy.SelectGround(input, batch.Observed, committedPlan, modules.Composer);
+                if (!Current()) return;
+            }
             var strategy = Strategy;
             var plan = strategy.Plan;
             var motion = strategy.PoseMotion;
@@ -311,59 +330,46 @@ namespace ThreeC.CharacterBehavior
         // 撤销本帧回执，已结算意图仍以固定步观测完成交接。
         internal void Discard(CharacterPlaybackEndSource source = CharacterPlaybackEndSource.BatchDiscarded)
         {
-            if (batch.Pending && !batch.StepsConsumed)
+            try
             {
+                if (!batch.Pending || batch.StepsConsumed) return;
                 batch.ClaimSteps();
-                steps.Consume(batch.CoveredSteps, batch.Input);
+                steps.Consume(batch.CoveredSteps, batch.Input, project: true);
             }
+            finally
+            {
+                batch = default;
+                modules.Composer.PublishReceipts(source);
+            }
+        }
+
+        // 接入或规划失败时丢弃该源帧剩余的固定步，防止随后用另一帧的预测重放。
+        internal void AbortFrame()
+        {
+            steps.Clear();
             batch = default;
-            modules.Composer.PublishReceipts(source);
+            modules.Composer.PublishReceipts(CharacterPlaybackEndSource.BatchDiscarded);
         }
 
-        // 提交新单次动作并使本帧尚未提交的候选重新参与仲裁。
-        internal CharacterActionPlayback PlayOnce(in CharacterOneShotRequest request, double? at, double now)
+        internal CharacterActionResources ActionResources => modules.Resources.ActionResources;
+
+        // 读侧取得前一帧后才将命令交给该角色的动作仲裁。
+        internal void ApplyAction(in CharacterActionCommand command, bool retainingActions = false) =>
+            command.Apply(modules.Composer, modules.Resources, retainingActions);
+
+        // 丢弃旧地面计划和步前缀，自动检测保留观测器已建立的新基线；独立动作按原时钟交接。
+        internal void ResetPoseHistory(bool resetObserver)
         {
             Join();
-            modules.Composer.SetTime(now);
-            if (!SynchronizeResources()) return null;
-            modules.Resources.CaptureOneShots();
-            var result = modules.Composer.PlayOnce(request, modules.Resources, at ?? modules.Composer.Time);
-            batch.RequestSelection(result != null);
-            return result;
-        }
-
-        // 分配本动作键的新持续实例，成功时返回可更新或撤回的请求。
-        internal CharacterAnimationRequest Hold(string key, float weight, double now)
-        {
-            Join();
-            modules.Composer.SetTime(now);
-            if (!SynchronizeResources() || !modules.Resources.CanSubmit(key)) return default;
-            var request = modules.Composer.Hold(key, weight);
-            batch.RequestSelection(request.InstanceId > 0);
-            return request;
-        }
-
-        // 给指定单次播放安排淡出，或在指定时点取消。
-        internal bool EndPlayback(CharacterActionPlayback playback, double? at, float? fade, double now)
-        {
-            Join();
-            modules.Composer.SetTime(now);
-            double time = at ?? modules.Composer.Time;
-            bool changed = fade.HasValue ? modules.Composer.FadeOut(playback, time, fade.Value)
-                : modules.Composer.Cancel(playback, time);
-            batch.RequestSelection(changed);
-            return changed;
-        }
-
-        // 消费已结算固定步并重新建立位移及姿态历史。
-        public void ResetPoseHistory()
-        {
-            Strategy.MarkBoundary("重置姿态历史");
+            Strategy.MarkBoundary("地面运动观测不连续");
             graphGeneration++;
-            Join();
-            Discard();
-            steps.Consume(steps.Count, batch.Input);
-            observer.InvalidatePosition();
+            steps.Clear();
+            batch = default;
+            modules.Composer.PublishReceipts();
+            var baseline = committedPlan.FullBody.Demand;
+            if (Strategy.Detail == null || baseline.IsLocomotion || baseline.Key == CharacterLocomotionKeys.IdleKey)
+                committedPlan = committedPlan.WithoutGround();
+            if (resetObserver) observer.InvalidatePosition();
             modules.Player.AfterEvaluation(ClearPoseHistory);
         }
 
@@ -377,8 +383,8 @@ namespace ThreeC.CharacterBehavior
         // 交接暂停或时间轴换代之前的工作，下一步重新建立运动基线。
         internal void ContinuityChanged(int simulationVersion, CharacterPlaybackEndSource source = CharacterPlaybackEndSource.BatchDiscarded)
         {
-            graphGeneration++;
             Join();
+            graphGeneration++;
             Discard(source);
             steps.Clear();
             observer.Reset(default, simulationVersion);
@@ -400,41 +406,11 @@ namespace ThreeC.CharacterBehavior
 #endif
         }
 
-        // 校验资源与实例号，接收持续动作后更新本批次的选姿需求。
-        public bool Submit(CharacterAnimationRequest request, double now)
-        {
-            Join();
-            modules.Composer.SetTime(now);
-            if (string.IsNullOrWhiteSpace(request.SemanticKey) || request.InstanceId <= 0 ||
-                !SynchronizeResources() || !modules.Resources.CanSubmit(request.SemanticKey))
-                return false;
-            bool accepted = modules.Composer.Submit(request);
-            batch.RequestSelection(accepted);
-            return accepted;
-        }
-
-        // 接回后台规划后读取动作实例的真实归属。
-        internal bool HasAction(string key, long instanceId)
-        {
-            Join();
-            return modules.Composer.HasAction(key, instanceId);
-        }
-
-        // 按语义键和实例号撤回动作并使本批次候选失效。
-        public bool Withdraw(string semanticKey, long instanceId, double now)
-        {
-            Join();
-            modules.Composer.SetTime(now);
-            bool removed = !string.IsNullOrWhiteSpace(semanticKey) && modules.Composer.Withdraw(semanticKey, instanceId);
-            batch.RequestSelection(removed);
-            return removed;
-        }
-
         // 清空两个时间域的观察历史，等待新代次的动作与位移。
         public void Reset(int currentStateVersion, int simulationVersion)
         {
-            graphGeneration++;
             Join();
+            graphGeneration++;
             Discard(CharacterPlaybackEndSource.StateReset);
             steps.Clear();
             stateVersion = currentStateVersion;
@@ -442,7 +418,8 @@ namespace ThreeC.CharacterBehavior
             Strategy.Instance.Reset();
             modules.Composer.Reset(CharacterPlaybackEndSource.StateReset);
             committedPlan = default;
-            modules.Player.AfterEvaluation(() => { Pose.Reset(); modules.Player.ResetPlayback(); });
+            Pose.Ik.ClearRequests();
+            modules.Player.AfterEvaluation(() => { Pose.Invalidate(); modules.Player.ResetPlayback(); });
 #if UNITY_EDITOR
             Strategy.MarkBoundary("角色状态重置");
             debugTrace.Clear();
@@ -477,10 +454,10 @@ namespace ThreeC.CharacterBehavior
         // 销毁播放图并释放该角色最后一次诊断结果。
         public void Release(CharacterPlaybackEndSource source)
         {
+            Join();
 #if UNITY_EDITOR
             Strategy.MarkBoundary("角色播放图释放");
 #endif
-            Join();
             Discard(source);
             steps.Clear();
             Strategy.Instance.Reset();

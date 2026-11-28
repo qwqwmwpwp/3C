@@ -14,6 +14,7 @@ namespace ThreeC.CharacterBehavior
         internal GroundPoseQuery EntryQuery;
         internal CharacterLocomotionPhase EntryPhase;
         internal bool EntryWithoutPast;
+        internal bool[] EntryOmittedPath;
         internal AnimationGait EntryInput;
         internal GroundTrackSide EntrySupport;
         internal Vector3 TurnDirection;
@@ -39,6 +40,12 @@ namespace ThreeC.CharacterBehavior
         // 结算已处理的转向请求，输入急转同时结算同一固定步的直接改向。
         internal void CompleteTurn(long inputStep, long directStep)
         {
+            long revision = inputStep < 0 ? inputStep : directStep;
+            if (revision < 0)
+            {
+                HandledInputTurn = HandledTurn = HandledReverse = revision;
+                return;
+            }
             if (inputStep != 0)
             {
                 HandledInputTurn = inputStep;
